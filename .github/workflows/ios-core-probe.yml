@@ -90,12 +90,8 @@ jobs:
         run: |
           set -euo pipefail
           cd esp-qemu/ios-build
-          grep -q '^#define CONFIG_TCG_INTERPRETER 1
-          xcrun vtool -show-build qemu-system-xtensa
-          xcrun vtool -show-build qemu-system-xtensa | grep -Eq 'platform[[:space:]]+IOS'
-          xcrun vtool -show-build qemu-system-xtensa | grep -Eq 'minos[[:space:]]+15\.0'
- config-host.h
-          ninja -j 4 qemu-system-xtensa
-          xcrun vtool -show-build qemu-system-xtensa
-          xcrun vtool -show-build qemu-system-xtensa | grep -Eq 'platform[[:space:]]+IOS'
-          xcrun vtool -show-build qemu-system-xtensa | grep -Eq 'minos[[:space:]]+15\.0'
+          grep -q '^#define CONFIG_TCG_INTERPRETER 1$' config-host.h
+          ninja -j 4 qemu-system-xtensa-unsigned
+          xcrun vtool -show-build qemu-system-xtensa-unsigned | tee platform.txt
+          grep -Eq 'platform[[:space:]]+IOS' platform.txt
+          grep -Eq 'minos[[:space:]]+15\.0' platform.txt
