@@ -1,0 +1,59 @@
+name: Kodeck firmware smoke test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/kodeck-guest.yml'
+      - 'tools/**'
+
+permissions:
+  contents: read
+
+jobs:
+  boot:
+    name: Offline Kodeck guest on desktop QEMU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ostapyrih/Arclet
+          ref: c45b094aa35eecbe587908f0176a612b3d8ac684
+          path: arclet-os
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install firmware build tools
+        run: python -m pip install platformio pillow
+      - name: Build Kodeck Studio factory
+        run: bash tools/build-kodeck-guest.sh arclet-os
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kodeck Studio factory
+          path: arclet-os/.pio/studio-build/studio-kodeck-v05/firmware.factory.bin
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/checkout@v4
+        with:
+          repository: espressif/qemu
+          ref: esp-develop-9.2.2-20261109
+          path: esp-qemu
+          persist-credentials: false
+      - name: Install QEMU dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential ninja-build pkg-config libglib2.0-dev libpixman-1-dev libfdt-dev libslirp-dev
+      - name: Compile the Xtensa interpreter
+        run: |
+          mkdir -p esp-qemu/build
+          cd esp-qemu/build
+          ../configure --target-list=xtensa-softmmu --enable-tcg-interpreter --disable-docs --disable-werror --disable-gtk --disable-sdl
+          ninja -j 4 qemu-system-xtensa
+          ./qemu-system-xtensa --version
+      - name: Check Kodeck boot
+        run: |
+          python tools/check-kodeck-boot.py --qemu "$PWD/esp-qemu/build/qemu-system-xtensa"             --factory arclet-os/.pio/studio-build/studio-kodeck-v05/firmware.factory.bin --timeout 120
