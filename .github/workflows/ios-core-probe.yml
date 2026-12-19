@@ -129,7 +129,7 @@ jobs:
           PY
           ../configure --cross-prefix="$PREFIX" --cpu=aarch64 --target-list=xtensa-softmmu \
             --enable-tcg-interpreter --disable-docs \
-            --disable-werror --disable-gtk --disable-cocoa --disable-sdl --disable-coreaudio \
+            --disable-werror --disable-gtk --disable-cocoa --disable-sdl --disable-coreaudio --disable-vnc --disable-opengl --disable-virglrenderer \
             --enable-slirp --disable-slirp-smbd --disable-modules --disable-tools || { tail -100 meson-logs/meson-log.txt 2>/dev/null || true; exit 1; }
       - name: Cross-compile the Xtensa guest core
         run: |
@@ -144,3 +144,76 @@ jobs:
           xcrun nm -gU libarclet-qemu-ios.dylib > symbols.txt
           grep -Eq ' _arclet_qemu_run$' symbols.txt
           xcrun otool -L libarclet-qemu-ios.dylib
+      - name: Stage and validate iOS embedded frameworks
+        run: |
+          set -euo pipefail
+          cd esp-qemu/ios-build
+          python3 - <<'PY'
+          import os, plistlib, re, shutil, subprocess
+          from pathlib import Path
+
+          def tool(*args):
+              return subprocess.check_output(('xcrun', *args), text=True)
+
+          root = Path(os.environ['PKG_CONFIG_LIBDIR']).resolve().parent
+          output = Path('Frameworks')
+          first = Path('libarclet-qemu-ios.dylib').resolve()
+          queue = [first]
+          images = {}
+          system = ('/usr/lib/', '/System/Library/')
+          while queue:
+              source = queue.pop().resolve()
+              if source in images:
+                  continue
+              arch = tool('lipo', '-archs', str(source)).strip()
+              build = tool('vtool', '-arch', 'arm64', '-show-build', str(source))
+              min_os = re.search(r'minos\s+(\d+(?:\.\d+)*)', build)
+              if arch != 'arm64' or not re.search(r'platform\s+IOS\b', build) or not min_os:
+                  raise SystemExit(f'Not an arm64 iPhoneOS image: {source}')
+              parts = tuple(map(int, min_os[1].split('.')))
+              if (parts + (0, 0, 0))[:3] > (15, 0, 0):
+                  raise SystemExit(f'{source} requires iOS {min_os[1]}')
+              links = [line.strip().split(' (compatibility version', 1)[0]
+                       for line in tool('otool', '-L', str(source)).splitlines()[2:]
+                       if ' (compatibility version' in line]
+              edges = {}
+              for link in links:
+                  if link.startswith(system):
+                      continue
+                  dep = (root / Path(link).name).resolve(strict=True)
+                  if not dep.is_relative_to(root):
+                      raise SystemExit(f'Dependency outside pinned sysroot: {link}')
+                  edges[link] = dep
+                  queue.append(dep)
+              name = 'ArcletQemu' if source == first else re.sub(r'[^A-Za-z0-9_]', '_', source.stem)
+              images[source] = (name, edges)
+
+          if len({name for name, _ in images.values()}) != len(images):
+              raise SystemExit('Framework names collide')
+          if not any(name.startswith('libslirp') for name, _ in images.values()):
+              raise SystemExit('The app closure is missing guest networking')
+          for source, (name, edges) in images.items():
+              folder = output / f'{name}.framework'
+              folder.mkdir(parents=True, exist_ok=False)
+              destination = folder / name
+              shutil.copyfile(source, destination)
+              os.chmod(destination, 0o755)
+              identity = f'@rpath/{name}.framework/{name}'
+              changes = []
+              for old, dep in edges.items():
+                  new = images[dep][0]
+                  changes.extend(('-change', old, f'@rpath/{new}.framework/{new}'))
+              tool('install_name_tool', '-id', identity, *changes, str(destination))
+              linked = tool('otool', '-L', str(destination))
+              for line in linked.splitlines()[1:]:
+                  link = line.strip().split(' (compatibility version', 1)[0]
+                  if not link.startswith(system + ('@rpath/',)):
+                      raise SystemExit(f'Unresolved dependency in {name}: {link}')
+              with (folder / 'Info.plist').open('wb') as stream:
+                  plistlib.dump(dict(CFBundleExecutable=name, CFBundleName=name,
+                      CFBundleIdentifier='com.ostapyrih.arcletpad.framework.' + name.replace('_', '-'),
+                      CFBundlePackageType='FMWK', CFBundleShortVersionString='1.0',
+                      CFBundleVersion='1', MinimumOSVersion='15.0',
+                      CFBundleSupportedPlatforms=['iPhoneOS']), stream)
+              print(f'{identity}: iOS 15-compatible')
+          PY
