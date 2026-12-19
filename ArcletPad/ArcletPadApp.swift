@@ -1,6 +1,10 @@
 import Combine
 import SwiftUI
 import CoreGraphics
+#if canImport(ArcletQemu)
+import ArcletQemu
+import Darwin
+#endif
 
 /// The engine supplies guest UART bytes and RGB565 frames in its own process.
 /// The iOS app must embed the interpreter before this view can boot a guest.
@@ -10,6 +14,7 @@ import CoreGraphics
     func writeUART(_ bytes: [UInt8])
     func pause()
     func resume()
+    func takeFrame() -> Data?
 }
 
 @MainActor final class KodeckPanel: ObservableObject {
@@ -20,6 +25,7 @@ import CoreGraphics
     private var engine: KodeckEngine?
 
     func connect(_ engine: KodeckEngine) {
+        if self.engine === engine { return }
         clear()
         self.engine?.pause()
         self.engine = engine
@@ -41,6 +47,7 @@ import CoreGraphics
         if !added.isEmpty { engine?.writeUART(added) }
     }
     func pulse() {
+        if let frame = engine?.takeFrame() { draw(frame) }
         let bytes = input.pulse
         if !bytes.isEmpty { engine?.writeUART(bytes) }
     }
@@ -48,6 +55,11 @@ import CoreGraphics
     func active(_ on: Bool) {
         if on { engine?.resume() }
         else { clear(); engine?.pause() }
+    }
+    func startEmbeddedGuest() {
+        #if canImport(ArcletQemu)
+        connect(EmbeddedKodeckEngine.shared)
+        #endif
     }
     private func draw(_ bytes: Data) {
         guard let rgba = KodeckVideo.rgba(bytes),
@@ -95,6 +107,7 @@ struct ConsoleView: View {
         }
         .background(Color(red: 0.06, green: 0.09, blue: 0.12).ignoresSafeArea())
         .preferredColorScheme(.dark)
+        .onAppear { panel.startEmbeddedGuest(); panel.active(phase == .active) }
         .onReceive(tick) { _ in if phase == .active { panel.pulse() } }
         .onChange(of: phase) { panel.active($0 == .active) }
         .onDisappear { panel.active(false) }
@@ -161,3 +174,114 @@ struct ConsoleView: View {
             }
     }
 }
+
+#if canImport(ArcletQemu)
+private final class FrameMailbox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var frame: Data?
+    func offer(_ bytes: UnsafePointer<UInt8>, count: Int) {
+        guard count == KodeckVideo.width * KodeckVideo.height * 2 else { return }
+        let copy = Data(bytes: bytes, count: count)
+        lock.lock()
+        frame = copy
+        lock.unlock()
+    }
+    func take() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = frame
+        frame = nil
+        return value
+    }
+}
+
+private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
+                               _ context: UnsafeMutableRawPointer?) {
+    guard let bytes, let context else { return }
+    Unmanaged<FrameMailbox>.fromOpaque(context).takeUnretainedValue().offer(bytes, count: count)
+}
+
+@MainActor private final class EmbeddedKodeckEngine: KodeckEngine {
+    static let shared = EmbeddedKodeckEngine()
+    private let mailbox = FrameMailbox()
+    private var started = false
+    var onFrame: ((Data) -> Void)?
+    var onFailure: ((String) -> Void)?
+
+    func takeFrame() -> Data? { mailbox.take() }
+    func writeUART(_ bytes: [UInt8]) {
+        guard started else { return }
+        bytes.withUnsafeBufferPointer { _ = arclet_qemu_uart($0.baseAddress, $0.count) }
+    }
+    func pause() { if started { arclet_qemu_pause(1) } }
+    func resume() {
+        arclet_qemu_pause(0)
+        guard !started else { return }
+        started = true
+        let box = mailbox
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let problem: String
+            do {
+                let arguments = try Self.guestArguments()
+                var argv = arguments.map { strdup($0) }
+                guard argv.allSatisfy({ $0 != nil }) else {
+                    argv.forEach { free($0) }
+                    throw CocoaError(.fileReadUnknown)
+                }
+                let argc = Int32(argv.count)
+                argv.append(nil)
+                let ctx = Unmanaged.passRetained(box)
+                defer {
+                    ctx.release()
+                    argv.forEach { free($0) }
+                }
+                let result = argv.withUnsafeMutableBufferPointer {
+                    arclet_qemu_run(argc, $0.baseAddress, receiveGuestFrame, ctx.toOpaque())
+                }
+                problem = "Arclet stopped (\(result)). Reopen the app to start again."
+            } catch {
+                problem = "Could not start Arclet: \(error.localizedDescription)"
+            }
+            DispatchQueue.main.async { self?.onFailure?(problem) }
+        }
+    }
+
+    nonisolated private static func guestArguments() throws -> [String] {
+        let fm = FileManager.default
+        let base = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                              appropriateFor: nil, create: true).appendingPathComponent("Kodeck", isDirectory: true)
+        try fm.createDirectory(at: base, withIntermediateDirectories: true)
+        let flash = base.appendingPathComponent("flash.bin")
+        let efuse = base.appendingPathComponent("efuse.bin")
+        let flashBytes = 16 * 1024 * 1024
+        if !fm.fileExists(atPath: flash.path) {
+            guard let seed = Bundle.main.url(forResource: "kodeck-factory", withExtension: "bin") else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            let length = try seed.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard (1...flashBytes).contains(length) else { throw CocoaError(.fileReadCorruptFile) }
+            var image = try Data(contentsOf: seed)
+            image.append(Data(repeating: 0xff, count: flashBytes - image.count))
+            try image.write(to: flash, options: .atomic)
+        }
+        guard try flash.resourceValues(forKeys: [.fileSizeKey]).fileSize == flashBytes else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        if !fm.fileExists(atPath: efuse.path) {
+            var bytes = Data(repeating: 0, count: 1024)
+            bytes[64] = 1 // Studio S3 ADC calibration fixture, not a physical device identity.
+            try bytes.write(to: efuse, options: .atomic)
+        }
+        func escaped(_ url: URL) -> String { url.path.replacingOccurrences(of: ",", with: ",,") }
+        return ["arclet-qemu", "-M", "esp32s3", "-m", "8M",
+                "-global", "ssi_psram.is_octal=true",
+                "-nic", "user,model=open_eth", "-display", "none", "-monitor", "none",
+                "-chardev", "null,id=arclet_input", "-serial", "chardev:arclet_input",
+                "-drive", "file=\(escaped(flash)),if=mtd,format=raw",
+                "-drive", "file=\(escaped(efuse)),if=none,format=raw,id=efuse",
+                "-global", "driver=nvram.esp32s3.efuse,property=drive,value=efuse",
+                "-global", "driver=timer.esp32s3.timg,property=wdt_disable,value=true",
+                "-device", "loader,addr=0x20030000,data=0x41430050,data-len=4", "-no-reboot"]
+    }
+}
+#endif
