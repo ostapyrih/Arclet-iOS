@@ -65,6 +65,7 @@ jobs:
           mkdir -p esp-qemu/ios-build
           cd esp-qemu/ios-build
           export PKG_CONFIG="$(command -v pkg-config)"
+          "$PKG_CONFIG" --modversion slirp || { echo '::error::Pinned iOS dependencies lack libslirp'; exit 1; }
           # Same CPU family, different operating systems: the Mac cannot run
           # iPhoneOS compiler probes. Keep native build tools separate.
           python3 -c 'from pathlib import Path; p=Path("../configure"); s=p.read_text(); k="  echo \"[properties]\" >> $cross"; assert s.count(k)==1; p.write_text(s.replace(k,k+"\n  echo \"needs_exe_wrapper = true\" >> $cross"))'
@@ -129,12 +130,13 @@ jobs:
           ../configure --cross-prefix="$PREFIX" --cpu=aarch64 --target-list=xtensa-softmmu \
             --enable-tcg-interpreter --disable-docs \
             --disable-werror --disable-gtk --disable-cocoa --disable-sdl --disable-coreaudio \
-            --disable-slirp --disable-modules --disable-tools || { tail -100 meson-logs/meson-log.txt 2>/dev/null || true; exit 1; }
+            --enable-slirp --disable-slirp-smbd --disable-modules --disable-tools || { tail -100 meson-logs/meson-log.txt 2>/dev/null || true; exit 1; }
       - name: Cross-compile the Xtensa guest core
         run: |
           set -euo pipefail
           cd esp-qemu/ios-build
           grep -E '^#define[[:space:]]+CONFIG_TCG_INTERPRETER([[:space:]]+1)?[[:space:]]*$' config-host.h || { echo "::error::Not an interpreter build"; exit 1; }
+          grep -E '^#define[[:space:]]+CONFIG_SLIRP([[:space:]]+1)?[[:space:]]*$' config-host.h || { echo "::error::User-mode networking not built"; exit 1; }
           ninja -k 0 -j 4 libarclet-qemu-ios.dylib
           xcrun vtool -show-build libarclet-qemu-ios.dylib | tee platform.txt
           grep -Eq 'platform[[:space:]]+IOS' platform.txt
