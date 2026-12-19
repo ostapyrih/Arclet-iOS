@@ -52,7 +52,7 @@ jobs:
           set -euo pipefail
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           PREFIX="$RUNNER_TEMP/ios-"
-          for entry in "gcc:clang" "g++:clang++" "ar:ar" "ranlib:ranlib" "strip:strip" "nm:nm"; do
+          for entry in "gcc:clang" "g++:clang++" "clang:clang" "clang++:clang++" "ar:ar" "ranlib:ranlib" "strip:strip" "nm:nm"; do
             name=${entry%%:*}
             tool=${entry#*:}
             binary=$(xcrun --sdk iphoneos --find "$tool")
