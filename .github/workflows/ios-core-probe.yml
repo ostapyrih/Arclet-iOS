@@ -92,7 +92,39 @@ jobs:
           old = "slirp = not_found\nif not get_option('slirp').auto() or have_system"
           new = "slirp = not_found\nif get_option('slirp').allowed() and (get_option('slirp').enabled() or have_system)"
           assert s.count(old) == 1, p
-          p.write_text(s.replace(old, new))
+          s = s.replace(old, new)
+          old = '    emulator = executable(exe_name, exe[\'sources\'],'
+          assert s.count(old) == 1, p
+          embed = '''    if target_name == 'xtensa' and exe['name'] == 'qemu-system-xtensa'
+                shared_library('arclet-qemu-ios', files('system/arclet-ios-entry.c'),
+                    install: false, c_args: c_args,
+                    dependencies: arch_deps + exe['dependencies'],
+                    objects: lib.extract_all_objects(recursive: true),
+                    link_depends: [block_syms, qemu_syms], link_args: link_args)
+              endif
+
+          '''
+          p.write_text(s.replace(old, embed + old))
+          Path('../system/arclet-ios-entry.c').write_text('''
+          /* SPDX-License-Identifier: GPL-2.0-or-later */
+          #include "qemu/osdep.h"
+          #include "qemu-main.h"
+          #include "sysemu/sysemu.h"
+          int qemu_default_main(void)
+          {
+              int status = qemu_main_loop();
+              qemu_cleanup(status);
+              return status;
+          }
+          int (*qemu_main)(void) = qemu_default_main;
+          int arclet_qemu_run(int argc, char **argv);
+          __attribute__((visibility("default")))
+          int arclet_qemu_run(int argc, char **argv)
+          {
+              qemu_init(argc, argv);
+              return qemu_main();
+          }
+          ''')
           PY
           ../configure --cross-prefix="$PREFIX" --cpu=aarch64 --target-list=xtensa-softmmu \
             --enable-tcg-interpreter --disable-docs \
@@ -103,7 +135,10 @@ jobs:
           set -euo pipefail
           cd esp-qemu/ios-build
           grep -E '^#define[[:space:]]+CONFIG_TCG_INTERPRETER([[:space:]]+1)?[[:space:]]*$' config-host.h || { echo "::error::Not an interpreter build"; exit 1; }
-          ninja -k 0 -j 4 qemu-system-xtensa-unsigned
-          xcrun vtool -show-build qemu-system-xtensa-unsigned | tee platform.txt
+          ninja -k 0 -j 4 libarclet-qemu-ios.dylib
+          xcrun vtool -show-build libarclet-qemu-ios.dylib | tee platform.txt
           grep -Eq 'platform[[:space:]]+IOS' platform.txt
           grep -Eq 'minos[[:space:]]+15\.0' platform.txt
+          xcrun nm -gU libarclet-qemu-ios.dylib > symbols.txt
+          grep -Eq ' _arclet_qemu_run$' symbols.txt
+          xcrun otool -L libarclet-qemu-ios.dylib
