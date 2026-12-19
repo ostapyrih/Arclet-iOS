@@ -47,6 +47,23 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends build-essential ninja-build pkg-config libglib2.0-dev libpixman-1-dev libfdt-dev libslirp-dev libgcrypt20-dev
+      - name: Prepare identical smoke inputs
+        run: |
+          # Keep serial stdin open, as Arclet Studio does with its QEMU subprocess.
+          sed 's/stdin=subprocess.DEVNULL/stdin=subprocess.PIPE/' tools/check-kodeck-boot.py > "$RUNNER_TEMP/check-kodeck-boot.py"
+          test -s arclet-os/.pio/studio-build/studio-kodeck-v05/firmware.factory.bin
+      - name: Test the official native QEMU build as a control
+        id: native
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/native-qemu"
+          curl -fsSL --retry 2 -o "$RUNNER_TEMP/native-qemu.tar.xz" 'https://github.com/espressif/qemu/releases/download/esp-develop-9.2.2-20261109/qemu-xtensa-softmmu-esp_develop_9.2.2_20261109-x86_64-linux-gnu.tar.xz'
+          echo 'fbc3bffa9fa71192847969a627a584aabe2e86d85bed4902a096ff06c2b8a815  '"$RUNNER_TEMP/native-qemu.tar.xz" | sha256sum --check
+          tar -xf "$RUNNER_TEMP/native-qemu.tar.xz" -C "$RUNNER_TEMP/native-qemu"
+          QEMU=$(find "$RUNNER_TEMP/native-qemu" -type f -name qemu-system-xtensa -print -quit)
+          test -x "$QEMU"
+          "$QEMU" --version
+          python "$RUNNER_TEMP/check-kodeck-boot.py" --qemu "$QEMU" --factory arclet-os/.pio/studio-build/studio-kodeck-v05/firmware.factory.bin --timeout 60
       - name: Compile the Xtensa interpreter
         run: |
           mkdir -p esp-qemu/build
@@ -54,6 +71,25 @@ jobs:
           ../configure --target-list=xtensa-softmmu --enable-tcg-interpreter --disable-docs --disable-werror --disable-gtk --disable-sdl
           ninja -j 4 qemu-system-xtensa
           ./qemu-system-xtensa --version
-      - name: Check Kodeck boot
+      - name: Check Kodeck boot with the interpreter
+        id: interpreter
+        continue-on-error: true
         run: |
-          python tools/check-kodeck-boot.py --qemu "$PWD/esp-qemu/build/qemu-system-xtensa"             --factory arclet-os/.pio/studio-build/studio-kodeck-v05/firmware.factory.bin --timeout 120
+          python "$RUNNER_TEMP/check-kodeck-boot.py" --qemu "$PWD/esp-qemu/build/qemu-system-xtensa" --factory arclet-os/.pio/studio-build/studio-kodeck-v05/firmware.factory.bin --timeout 65
+      - name: Retry the interpreter with deterministic guest time
+        if: steps.interpreter.outcome == 'failure'
+        id: deterministic
+        continue-on-error: true
+        run: |
+          printf '#!/bin/sh\nexec "%s" -accel tcg,thread=single -icount shift=3,sleep=off "$@"\n' "$PWD/esp-qemu/build/qemu-system-xtensa" > "$RUNNER_TEMP/qemu-deterministic"
+          chmod +x "$RUNNER_TEMP/qemu-deterministic"
+          python "$RUNNER_TEMP/check-kodeck-boot.py" --qemu "$RUNNER_TEMP/qemu-deterministic" --factory arclet-os/.pio/studio-build/studio-kodeck-v05/firmware.factory.bin --timeout 90
+      - name: Report boot outcomes
+        if: always()
+        env:
+          NATIVE: ${{ steps.native.outcome }}
+          INTERPRETER: ${{ steps.interpreter.outcome }}
+          DETERMINISTIC: ${{ steps.deterministic.outcome }}
+        run: |
+          echo "Native: $NATIVE; interpreted: $INTERPRETER; deterministic: $DETERMINISTIC"
+          [[ "$INTERPRETER" == success || "$DETERMINISTIC" == success ]]
