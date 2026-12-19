@@ -39,6 +39,8 @@ jobs:
             -o "$RUNNER_TEMP/utm-sysroot.zip"
           echo "88853a3961a93911803bc5940559272f2269d950c02db590af7fc1e8a6af143d  $RUNNER_TEMP/utm-sysroot.zip" | shasum -a 256 -c -
           unzip -q "$RUNNER_TEMP/utm-sysroot.zip" -d "$RUNNER_TEMP/arclet-ios-sysroot"
+          test -f "$RUNNER_TEMP/arclet-ios-sysroot/sysroot.tgz"
+          tar -xzf "$RUNNER_TEMP/arclet-ios-sysroot/sysroot.tgz" -C "$RUNNER_TEMP/arclet-ios-sysroot"
           PC=$(find "$RUNNER_TEMP/arclet-ios-sysroot" -name glib-2.0.pc -type f -print -quit)
           test -n "$PC" || { echo "::error::Downloaded sysroot is missing glib-2.0.pc"; exit 1; }
           DIR=$(dirname "$PC")
