@@ -109,20 +109,120 @@ jobs:
           Path('../system/arclet-ios-entry.c').write_text('''
           /* SPDX-License-Identifier: GPL-2.0-or-later */
           #include "qemu/osdep.h"
+          #include "chardev/char.h"
+          #include "exec/cpu-common.h"
           #include "qemu-main.h"
+          #include "qemu/timer.h"
           #include "sysemu/sysemu.h"
+          #include "sysemu/runstate.h"
+
+          #define KODECK_FRAME_BYTES (320 * 240 * 2)
+          #define KODECK_FRAME_ADDRESS 0x20000000
+          #define UART_CAPACITY 256
+
+          typedef void (*ArcletFrameFn)(const uint8_t *, size_t, void *);
+          static ArcletFrameFn on_frame;
+          static void *callback_context;
+          static QEMUTimer *poll_timer;
+          static GMutex uart_lock;
+          static uint8_t uart[UART_CAPACITY];
+          static size_t read_index, write_index;
+          static gint launched, paused_wanted;
+          static uint8_t frame[KODECK_FRAME_BYTES];
+          static uint8_t sent_frame[KODECK_FRAME_BYTES];
+          static bool has_frame;
+
+          __attribute__((visibility("default")))
+          size_t arclet_qemu_uart(const uint8_t *bytes, size_t count);
+          __attribute__((visibility("default")))
+          void arclet_qemu_pause(int pause);
+          __attribute__((visibility("default")))
+          int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, void *ctx);
+
+          size_t arclet_qemu_uart(const uint8_t *bytes, size_t count)
+          {
+              size_t accepted = 0;
+              if (bytes == NULL) {
+                  return 0;
+              }
+              g_mutex_lock(&uart_lock);
+              while (accepted < count && (write_index + 1) % UART_CAPACITY != read_index) {
+                  uart[write_index] = bytes[accepted++];
+                  write_index = (write_index + 1) % UART_CAPACITY;
+              }
+              g_mutex_unlock(&uart_lock);
+              return accepted;
+          }
+
+          void arclet_qemu_pause(int pause)
+          {
+              g_atomic_int_set(&paused_wanted, pause != 0);
+              if (pause) {
+                  g_mutex_lock(&uart_lock);
+                  read_index = write_index;
+                  g_mutex_unlock(&uart_lock);
+              }
+          }
+
+          static void poll_guest(void *unused)
+          {
+              Chardev *serial;
+              uint8_t pending[64];
+              size_t n = 0;
+              (void)unused;
+              if (g_atomic_int_get(&paused_wanted)) {
+                  if (runstate_is_running()) {
+                      vm_stop(RUN_STATE_PAUSED);
+                  }
+                  goto rearm;
+              }
+              if (runstate_check(RUN_STATE_PAUSED)) {
+                  vm_start();
+              }
+              serial = qemu_chr_find("arclet_input");
+              if (serial != NULL) {
+                  int window = MIN(qemu_chr_be_can_write(serial), (int)sizeof(pending));
+                  g_mutex_lock(&uart_lock);
+                  while (window > 0 && n < (size_t)window && read_index != write_index) {
+                      pending[n++] = uart[read_index];
+                      read_index = (read_index + 1) % UART_CAPACITY;
+                  }
+                  g_mutex_unlock(&uart_lock);
+                  if (n != 0) {
+                      qemu_chr_be_write(serial, pending, n);
+                  }
+              }
+              if (on_frame != NULL) {
+                  cpu_physical_memory_read(KODECK_FRAME_ADDRESS, frame, sizeof(frame));
+                  if (!has_frame || memcmp(frame, sent_frame, sizeof(frame)) != 0) {
+                      memcpy(sent_frame, frame, sizeof(frame));
+                      has_frame = true;
+                      on_frame(frame, sizeof(frame), callback_context);
+                  }
+              }
+          rearm:
+              timer_mod(poll_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 32);
+          }
+
           int qemu_default_main(void)
           {
               int status = qemu_main_loop();
+              timer_free(poll_timer);
               qemu_cleanup(status);
               return status;
           }
           int (*qemu_main)(void) = qemu_default_main;
-          int arclet_qemu_run(int argc, char **argv);
-          __attribute__((visibility("default")))
-          int arclet_qemu_run(int argc, char **argv)
+
+          int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, void *ctx)
           {
+              if (!g_atomic_int_compare_and_exchange(&launched, 0, 1)) {
+                  return 2;
+              }
+              on_frame = cb;
+              callback_context = ctx;
               qemu_init(argc, argv);
+              poll_timer = timer_new_ms(QEMU_CLOCK_REALTIME, poll_guest, NULL);
+              timer_mod(poll_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
               return qemu_main();
           }
           ''')
@@ -142,7 +242,7 @@ jobs:
           grep -Eq 'platform[[:space:]]+IOS' platform.txt
           grep -Eq 'minos[[:space:]]+15\.0' platform.txt
           xcrun nm -gU libarclet-qemu-ios.dylib > symbols.txt
-          grep -Eq ' _arclet_qemu_run$' symbols.txt
+          for export in run uart pause; do grep -Eq " _arclet_qemu_${export}\$" symbols.txt; done
           xcrun otool -L libarclet-qemu-ios.dylib
       - name: Stage and validate iOS embedded frameworks
         run: |
