@@ -81,6 +81,12 @@ jobs:
               head, tail = old.split('\n', 1)
               macro = head.split()[1]
               p.write_text(s.replace(old, f'#if defined({macro}) && !defined(CONFIG_TCG_INTERPRETER)\n{tail}'))
+          p = Path('../block/file-posix.c')
+          s = p.read_text()
+          old = '#include <sys/ioctl.h>\n#if defined(HAVE_HOST_BLOCK_DEVICE)\n#include <paths.h>\n#include <sys/param.h>\n#include <sys/mount.h>'
+          new = '#include <sys/ioctl.h>\n#include <sys/mount.h>\n#if defined(HAVE_HOST_BLOCK_DEVICE)\n#include <paths.h>\n#include <sys/param.h>'
+          assert s.count(old) == 1, p
+          p.write_text(s.replace(old, new))
           PY
           ../configure --cross-prefix="$PREFIX" --cpu=aarch64 --target-list=xtensa-softmmu \
             --enable-tcg-interpreter --disable-docs \
