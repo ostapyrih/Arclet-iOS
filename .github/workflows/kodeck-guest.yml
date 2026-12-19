@@ -46,7 +46,7 @@ jobs:
       - name: Install QEMU dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends build-essential ninja-build pkg-config libglib2.0-dev libpixman-1-dev libfdt-dev libslirp-dev
+          sudo apt-get install -y --no-install-recommends build-essential ninja-build pkg-config libglib2.0-dev libpixman-1-dev libfdt-dev libslirp-dev libgcrypt20-dev
       - name: Compile the Xtensa interpreter
         run: |
           mkdir -p esp-qemu/build
