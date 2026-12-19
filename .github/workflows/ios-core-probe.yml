@@ -1,0 +1,76 @@
+name: iOS ARM64 emulator-core compile probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ios-core-probe.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  cross-compile:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: espressif/qemu
+          ref: esp-develop-9.2.2-20261109
+          path: esp-qemu
+          persist-credentials: false
+      - name: Check that the runner has an iPhoneOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          brew install ninja pkgconf
+      - name: Stage pinned iOS dependencies for the compile probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/arclet-ios-sysroot"
+          curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            https://api.github.com/repos/utmapp/UTM/actions/artifacts/14263551705/zip \
+            -o "$RUNNER_TEMP/utm-sysroot.zip"
+          echo "88853a3961a93911803bc5940559272f2269d950c02db590af7fc1e8a6af143d  $RUNNER_TEMP/utm-sysroot.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/utm-sysroot.zip" -d "$RUNNER_TEMP/arclet-ios-sysroot"
+          PC=$(find "$RUNNER_TEMP/arclet-ios-sysroot" -name glib-2.0.pc -type f -print -quit)
+          test -n "$PC" || { echo "::error::Downloaded sysroot is missing glib-2.0.pc"; exit 1; }
+          DIR=$(dirname "$PC")
+          ROOT=$(cd "$DIR/../.." && pwd)
+          find "$DIR" -name '*.pc' -type f -exec sed -i '' "s|^prefix=.*$|prefix=$ROOT|" {} +
+          echo "PKG_CONFIG_LIBDIR=$DIR" >> "$GITHUB_ENV"
+      - name: Configure Espressif QEMU for arm64 iPhoneOS 15
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          PREFIX="$RUNNER_TEMP/ios-"
+          for entry in "gcc:clang" "g++:clang++" "ar:ar" "ranlib:ranlib" "strip:strip" "nm:nm"; do
+            name=${entry%%:*}
+            tool=${entry#*:}
+            binary=$(xcrun --sdk iphoneos --find "$tool")
+            case "$tool" in
+              clang*) printf '#!/bin/sh\nexec "%s" -target arm64-apple-ios15.0 -isysroot "%s" "$@"\n' "$binary" "$SDK" > "$PREFIX$name" ;;
+              *) printf '#!/bin/sh\nexec "%s" "$@"\n' "$binary" > "$PREFIX$name" ;;
+            esac
+            chmod +x "$PREFIX$name"
+          done
+          mkdir -p esp-qemu/ios-build
+          cd esp-qemu/ios-build
+          ../configure --cross-prefix="$PREFIX" --cpu=aarch64 --target-list=xtensa-softmmu \
+            --pkg-config="$(command -v pkg-config)" --enable-tcg-interpreter --disable-docs \
+            --disable-werror --disable-gtk --disable-cocoa --disable-sdl --disable-coreaudio \
+            --disable-slirp --disable-modules --disable-tools
+      - name: Cross-compile the Xtensa guest core
+        run: |
+          set -euo pipefail
+          cd esp-qemu/ios-build
+          ninja -j 4 qemu-system-xtensa
+          xcrun vtool -show-build qemu-system-xtensa
+          xcrun vtool -show-build qemu-system-xtensa | grep -Eq 'platform[[:space:]]+IOS'
+          xcrun vtool -show-build qemu-system-xtensa | grep -Eq 'minos[[:space:]]+15\.0'
