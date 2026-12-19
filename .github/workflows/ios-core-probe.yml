@@ -6,6 +6,8 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/ios-core-probe.yml'
+      - 'ArcletPad/**'
+      - 'ArcletPad.xcodeproj/**'
 
 permissions:
   contents: read
@@ -16,6 +18,10 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: arclet-ios-source
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: espressif/qemu
@@ -317,3 +323,50 @@ jobs:
                       CFBundleSupportedPlatforms=['iPhoneOS']), stream)
               print(f'{identity}: iOS 15-compatible')
           PY
+      - name: Link ArcletPad against the embedded emulator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          FRAMEWORKS="$GITHUB_WORKSPACE/esp-qemu/ios-build/Frameworks"
+          QEMU="$FRAMEWORKS/ArcletQemu.framework"
+          mkdir -p "$QEMU/Headers" "$QEMU/Modules"
+          cat >"$QEMU/Headers/ArcletQemu.h" <<'HEADER'
+          #include <stddef.h>
+          #include <stdint.h>
+          typedef void (*ArcletFrameFn)(const uint8_t *, size_t, void *);
+          int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, void *ctx);
+          size_t arclet_qemu_uart(const uint8_t *bytes, size_t count);
+          void arclet_qemu_pause(int pause);
+          HEADER
+          cat >"$QEMU/Modules/module.modulemap" <<'MODULE'
+          framework module ArcletQemu {
+              umbrella header "ArcletQemu.h"
+              export *
+          }
+          MODULE
+          BUILD="$RUNNER_TEMP/arclet-app-build"
+          cd "$GITHUB_WORKSPACE/arclet-ios-source"
+          xcodebuild -project ArcletPad.xcodeproj -target ArcletPad -configuration Release -sdk iphoneos -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO CONFIGURATION_BUILD_DIR="$BUILD" FRAMEWORK_SEARCH_PATHS="$FRAMEWORKS" \
+            OTHER_LDFLAGS="-framework ArcletQemu" LD_RUNPATH_SEARCH_PATHS='@executable_path/Frameworks' build
+          APP="$BUILD/ArcletPad.app"
+          xcrun otool -L "$APP/ArcletPad" | tee "$BUILD/app-links.txt"
+          grep -F '@rpath/ArcletQemu.framework/ArcletQemu' "$BUILD/app-links.txt"
+          xcrun vtool -show-build "$APP/ArcletPad" | tee "$BUILD/app-platform.txt"
+          grep -Eq 'platform[[:space:]]+IOS' "$BUILD/app-platform.txt"
+          grep -Eq 'minos[[:space:]]+15\.0' "$BUILD/app-platform.txt"
+          ditto "$FRAMEWORKS" "$APP/Frameworks"
+          curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            https://api.github.com/repos/ostapyrih/Arclet-iOS/actions/artifacts/17324425759/zip \
+            -o "$BUILD/kodeck-release.zip"
+          mkdir -p "$BUILD/kodeck-fixture"
+          unzip -q "$BUILD/kodeck-release.zip" -d "$BUILD/kodeck-fixture"
+          SEED=$(find "$BUILD/kodeck-fixture" -type f -name firmware.factory.bin -print)
+          test -f "$SEED"
+          SIZE=$(stat -f %z "$SEED")
+          test "$SIZE" -gt 0 && test "$SIZE" -le 16777216
+          cp "$SEED" "$APP/kodeck-factory.bin"
+          test -s "$APP/kodeck-factory.bin"
+          echo "Linked iOS 15 test app includes Kodeck firmware and the 11 embedded runtime frameworks."
