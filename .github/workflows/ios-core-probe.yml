@@ -68,6 +68,20 @@ jobs:
           # Same CPU family, different operating systems: the Mac cannot run
           # iPhoneOS compiler probes. Keep native build tools separate.
           python3 -c 'from pathlib import Path; p=Path("../configure"); s=p.read_text(); k="  echo \"[properties]\" >> $cross"; assert s.count(k)==1; p.write_text(s.replace(k,k+"\n  echo \"needs_exe_wrapper = true\" >> $cross"))'
+          # TCI stores bytecode in data pages, never executable host instructions.
+          python3 - <<'PY'
+          from pathlib import Path
+          for fn, old in [
+              ('../include/qemu/osdep.h', '#ifdef __APPLE__\nstatic inline void qemu_thread_jit_execute'),
+              ('../tcg/region.c', '#ifdef CONFIG_DARWIN\n    /* Applicable to both iOS and macOS (Apple Silicon). */'),
+          ]:
+              p = Path(fn)
+              s = p.read_text()
+              assert s.count(old) == 1, fn
+              head, tail = old.split('\n', 1)
+              macro = head.split()[1]
+              p.write_text(s.replace(old, f'#if defined({macro}) && !defined(CONFIG_TCG_INTERPRETER)\n{tail}'))
+          PY
           ../configure --cross-prefix="$PREFIX" --cpu=aarch64 --target-list=xtensa-softmmu \
             --enable-tcg-interpreter --disable-docs \
             --disable-werror --disable-gtk --disable-cocoa --disable-sdl --disable-coreaudio \
@@ -76,6 +90,11 @@ jobs:
         run: |
           set -euo pipefail
           cd esp-qemu/ios-build
+          grep -q '^#define CONFIG_TCG_INTERPRETER 1
+          xcrun vtool -show-build qemu-system-xtensa
+          xcrun vtool -show-build qemu-system-xtensa | grep -Eq 'platform[[:space:]]+IOS'
+          xcrun vtool -show-build qemu-system-xtensa | grep -Eq 'minos[[:space:]]+15\.0'
+ config-host.h
           ninja -j 4 qemu-system-xtensa
           xcrun vtool -show-build qemu-system-xtensa
           xcrun vtool -show-build qemu-system-xtensa | grep -Eq 'platform[[:space:]]+IOS'
