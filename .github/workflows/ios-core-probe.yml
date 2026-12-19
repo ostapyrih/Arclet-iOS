@@ -87,6 +87,12 @@ jobs:
           new = '#include <sys/ioctl.h>\n#include <sys/mount.h>\n#if defined(HAVE_HOST_BLOCK_DEVICE)\n#include <paths.h>\n#include <sys/param.h>'
           assert s.count(old) == 1, p
           p.write_text(s.replace(old, new))
+          p = Path('../meson.build')
+          s = p.read_text()
+          old = "slirp = not_found\nif not get_option('slirp').auto() or have_system"
+          new = "slirp = not_found\nif get_option('slirp').allowed() and (get_option('slirp').enabled() or have_system)"
+          assert s.count(old) == 1, p
+          p.write_text(s.replace(old, new))
           PY
           ../configure --cross-prefix="$PREFIX" --cpu=aarch64 --target-list=xtensa-softmmu \
             --enable-tcg-interpreter --disable-docs \
@@ -97,7 +103,7 @@ jobs:
           set -euo pipefail
           cd esp-qemu/ios-build
           grep -E '^#define[[:space:]]+CONFIG_TCG_INTERPRETER([[:space:]]+1)?[[:space:]]*$' config-host.h || { echo "::error::Not an interpreter build"; exit 1; }
-          ninja -j 4 qemu-system-xtensa-unsigned
+          ninja -k 0 -j 4 qemu-system-xtensa-unsigned
           xcrun vtool -show-build qemu-system-xtensa-unsigned | tee platform.txt
           grep -Eq 'platform[[:space:]]+IOS' platform.txt
           grep -Eq 'minos[[:space:]]+15\.0' platform.txt
