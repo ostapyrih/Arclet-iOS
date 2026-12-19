@@ -90,7 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           cd esp-qemu/ios-build
-          grep -q '^#define CONFIG_TCG_INTERPRETER 1$' config-host.h
+          grep -E '^#define[[:space:]]+CONFIG_TCG_INTERPRETER([[:space:]]+1)?[[:space:]]*$' config-host.h || { echo "::error::Not an interpreter build"; exit 1; }
           ninja -j 4 qemu-system-xtensa-unsigned
           xcrun vtool -show-build qemu-system-xtensa-unsigned | tee platform.txt
           grep -Eq 'platform[[:space:]]+IOS' platform.txt
