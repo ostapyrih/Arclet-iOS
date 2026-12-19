@@ -370,3 +370,32 @@ jobs:
           cp "$SEED" "$APP/kodeck-factory.bin"
           test -s "$APP/kodeck-factory.bin"
           echo "Linked iOS 15 test app includes Kodeck firmware and the 11 embedded runtime frameworks."
+      - name: Package and verify unsigned iPhoneOS IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/arclet-app-build/ArcletPad.app"
+          STAGE=$(mktemp -d "$RUNNER_TEMP/arclet-ipa.XXXXXX")
+          IPA="$RUNNER_TEMP/ArcletPad-iOS15-arm64-unsigned.ipa"
+          test -z "$(find "$APP" \( -name esp32s3_rev0_rom.bin -o -name embedded.mobileprovision \) -print)"
+          mkdir -p "$STAGE/Payload"
+          ditto "$APP" "$STAGE/Payload/ArcletPad.app"
+          (cd "$STAGE" && /usr/bin/zip -qr "$IPA" Payload)
+          /usr/bin/unzip -tq "$IPA"
+          /usr/bin/unzip -q "$IPA" -d "$STAGE/verified"
+          PACKED="$STAGE/verified/Payload/ArcletPad.app"
+          test -f "$PACKED/Info.plist"
+          test -x "$PACKED/ArcletPad"
+          test -x "$PACKED/Frameworks/ArcletQemu.framework/ArcletQemu"
+          find "$PACKED/Frameworks" -maxdepth 1 -name 'libslirp*.framework' -print | grep libslirp
+          diff -qr "$APP/Frameworks" "$PACKED/Frameworks"
+          test -s "$PACKED/kodeck-factory.bin"
+          cmp "$APP/kodeck-factory.bin" "$PACKED/kodeck-factory.bin"
+          echo 'Unsigned iPhoneOS IPA: ordinary iOS installation requires signing and provisioning.'
+      - name: Upload unsigned IPA to the private Actions run
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArcletPad-iOS15-arm64-unsigned
+          path: ${{ runner.temp }}/ArcletPad-iOS15-arm64-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
