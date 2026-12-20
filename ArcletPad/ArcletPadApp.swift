@@ -783,14 +783,17 @@ private final class ArcletNative: @unchecked Sendable {
 
     nonisolated private static func guestArguments(progress: @Sendable (BootPhase) -> Void) async throws -> [String] {
         let fm = FileManager.default
+        // The pre-unified Kodeck alpha used a different target and update channel.
+        // Leave its flash and saves intact; the Studio S3 guest owns a separate disk
+        // and keeps it across app updates and ordinary starts.
         let base = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                              appropriateFor: nil, create: true).appendingPathComponent("Kodeck", isDirectory: true)
+                              appropriateFor: nil, create: true).appendingPathComponent("StudioS3", isDirectory: true)
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
         let flash = base.appendingPathComponent("flash.bin")
         let efuse = base.appendingPathComponent("efuse.bin")
         let flashBytes = 16 * 1024 * 1024
         if !fm.fileExists(atPath: flash.path) {
-            guard let seed = Bundle.main.url(forResource: "kodeck-factory", withExtension: "bin") else {
+            guard let seed = Bundle.main.url(forResource: "studio-s3-factory", withExtension: "bin") else {
                 throw CocoaError(.fileNoSuchFile)
             }
             let length = try seed.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
