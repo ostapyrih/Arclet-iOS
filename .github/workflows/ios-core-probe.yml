@@ -3,6 +3,10 @@ name: iOS ARM64 emulator-core compile probe
 on:
   workflow_dispatch:
     inputs:
+      simulator_store_test:
+        description: Run the real signed guest Store test on iPhone Simulator instead of building a device IPA
+        type: boolean
+        default: false
       diagnostic_artifact_id:
         description: Optional signed package artifact ID from ostapyrih/Arclet Actions
         type: string
@@ -33,12 +37,13 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 tools/test-studio-factory.py
+      - run: python3 tools/test-ios-simulator-store.py
       - name: Test guest diagnostic allowlist and stream limits
         run: cc -std=c11 -Wall -Wextra -Werror -I tools Tests/netdiag.c -o "$RUNNER_TEMP/netdiag" && "$RUNNER_TEMP/netdiag"
   cross-compile:
     needs: factory-contract
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,10 +60,41 @@ jobs:
         run: |
           xcrun swiftc -swift-version 5 ArcletPad/Kodeck.swift ArcletPad/RGB565.swift Tests/main.swift -o "$RUNNER_TEMP/arclet-touch-tests"
           "$RUNNER_TEMP/arclet-touch-tests"
-      - name: Check that the runner has an iPhoneOS SDK
+      - name: Select a matching Apple SDK and sysroot
+        env:
+          STORE_SIMULATOR: ${{ inputs.simulator_store_test }}
+          ARTIFACT_ID: ${{ inputs.diagnostic_artifact_id }}
+          MANIFEST_SHA256: ${{ inputs.diagnostic_manifest_sha256 }}
         run: |
+          set -euo pipefail
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
+          if [[ "$STORE_SIMULATOR" == true ]]; then
+            [[ "$(uname -m)" == arm64 ]]
+            [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$MANIFEST_SHA256" =~ ^[a-f0-9]{64}$ ]]
+            sdk=iphonesimulator
+            target=arm64-apple-ios15.0-simulator
+            platform=IOSSIMULATOR
+            bundle_platform=iPhoneSimulator
+            artifact=14263428167
+            checksum=f490cc9f2308921e01d759d55ce95aa44adecba9a7ec4c2e8e03c51b48adc371
+            xcrun simctl list runtimes available
+          else
+            sdk=iphoneos
+            target=arm64-apple-ios15.0
+            platform=IOS
+            bundle_platform=iPhoneOS
+            artifact=14263551705
+            checksum=88853a3961a93911803bc5940559272f2269d950c02db590af7fc1e8a6af143d
+          fi
+          {
+            echo "ARCLET_APPLE_SDK=$sdk"
+            echo "ARCLET_APPLE_TARGET=$target"
+            echo "ARCLET_MACH_PLATFORM=$platform"
+            echo "ARCLET_BUNDLE_PLATFORM=$bundle_platform"
+            echo "ARCLET_SYSROOT_ARTIFACT=$artifact"
+            echo "ARCLET_SYSROOT_SHA256=$checksum"
+          } >> "$GITHUB_ENV"
+          xcrun --sdk "$sdk" --show-sdk-path
           brew install ninja pkgconf openssl@3
       - name: Verify the current Studio S3 release factory
         working-directory: arclet-ios-source
@@ -111,9 +147,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/arclet-ios-sysroot"
           curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" \
             -H 'Accept: application/vnd.github+json' \
-            https://api.github.com/repos/utmapp/UTM/actions/artifacts/14263551705/zip \
+            "https://api.github.com/repos/utmapp/UTM/actions/artifacts/$ARCLET_SYSROOT_ARTIFACT/zip" \
             -o "$RUNNER_TEMP/utm-sysroot.zip"
-          echo "88853a3961a93911803bc5940559272f2269d950c02db590af7fc1e8a6af143d  $RUNNER_TEMP/utm-sysroot.zip" | shasum -a 256 -c -
+          echo "$ARCLET_SYSROOT_SHA256  $RUNNER_TEMP/utm-sysroot.zip" | shasum -a 256 -c -
           unzip -q "$RUNNER_TEMP/utm-sysroot.zip" -d "$RUNNER_TEMP/arclet-ios-sysroot"
           test -f "$RUNNER_TEMP/arclet-ios-sysroot/sysroot.tgz"
           tar -xzf "$RUNNER_TEMP/arclet-ios-sysroot/sysroot.tgz" -C "$RUNNER_TEMP/arclet-ios-sysroot"
@@ -123,17 +159,17 @@ jobs:
           ROOT=$(cd "$DIR/../.." && pwd)
           find "$DIR" -name '*.pc' -type f -exec sed -i '' "s|^prefix=.*$|prefix=$ROOT|" {} +
           echo "PKG_CONFIG_LIBDIR=$DIR" >> "$GITHUB_ENV"
-      - name: Configure Espressif QEMU for arm64 iPhoneOS 15
+      - name: Configure Espressif QEMU for matching Apple platform
         run: |
           set -euo pipefail
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          SDK=$(xcrun --sdk "$ARCLET_APPLE_SDK" --show-sdk-path)
           PREFIX="$RUNNER_TEMP/ios-"
           for entry in "gcc:clang" "g++:clang++" "clang:clang" "clang++:clang++" "ar:ar" "ranlib:ranlib" "strip:strip" "nm:nm"; do
             name=${entry%%:*}
             tool=${entry#*:}
-            binary=$(xcrun --sdk iphoneos --find "$tool")
+            binary=$(xcrun --sdk "$ARCLET_APPLE_SDK" --find "$tool")
             case "$tool" in
-              clang*) printf '#!/bin/sh\nexec "%s" -target arm64-apple-ios15.0 -isysroot "%s" "$@"\n' "$binary" "$SDK" > "$PREFIX$name" ;;
+              clang*) printf '#!/bin/sh\nexec "%s" -target "%s" -isysroot "%s" "$@"\n' "$binary" "$ARCLET_APPLE_TARGET" "$SDK" > "$PREFIX$name" ;;
               *) printf '#!/bin/sh\nexec "%s" "$@"\n' "$binary" > "$PREFIX$name" ;;
             esac
             chmod +x "$PREFIX$name"
@@ -676,7 +712,7 @@ jobs:
             grep -Fx "misc.esp32s3.$type" arclet-device-types.txt
           done
           xcrun vtool -show-build libarclet-qemu-ios.dylib | tee platform.txt
-          grep -Eq 'platform[[:space:]]+IOS' platform.txt
+          grep -Eq "platform[[:space:]]+${ARCLET_MACH_PLATFORM}[[:space:]]*$" platform.txt
           grep -Eq 'minos[[:space:]]+15\.0' platform.txt
           xcrun nm -gU libarclet-qemu-ios.dylib > symbols.txt
           for export in run uart pause boot_stage request_reset; do grep -Eq " _arclet_qemu_${export}\$" symbols.txt; done
@@ -705,8 +741,8 @@ jobs:
               arch = tool('lipo', '-archs', str(source)).strip()
               build = tool('vtool', '-arch', 'arm64', '-show-build', str(source))
               min_os = re.search(r'minos\s+(\d+(?:\.\d+)*)', build)
-              if arch != 'arm64' or not re.search(r'platform\s+IOS\b', build) or not min_os:
-                  raise SystemExit(f'Not an arm64 iPhoneOS image: {source}')
+              if arch != 'arm64' or not re.search(r'platform\s+' + re.escape(os.environ['ARCLET_MACH_PLATFORM']) + r'\b', build) or not min_os:
+                  raise SystemExit(f"Wrong Apple platform or architecture: {source} (expected {os.environ['ARCLET_MACH_PLATFORM']})")
               parts = tuple(map(int, min_os[1].split('.')))
               if (parts + (0, 0, 0))[:3] > (15, 0, 0):
                   raise SystemExit(f'{source} requires iOS {min_os[1]}')
@@ -751,7 +787,7 @@ jobs:
                       CFBundleIdentifier='com.ostapyrih.arcletpad.framework.' + name.replace('_', '-'),
                       CFBundlePackageType='FMWK', CFBundleShortVersionString='1.0',
                       CFBundleVersion='1', MinimumOSVersion='15.0',
-                      CFBundleSupportedPlatforms=['iPhoneOS']), stream)
+                      CFBundleSupportedPlatforms=[os.environ['ARCLET_BUNDLE_PLATFORM']]), stream)
               print(f'{identity}: iOS 15-compatible')
           PY
       - name: Build ArcletPad with deferred emulator loading
@@ -762,8 +798,12 @@ jobs:
           FRAMEWORKS="$GITHUB_WORKSPACE/esp-qemu/ios-build/Frameworks"
           BUILD="$RUNNER_TEMP/arclet-app-build"
           cd "$GITHUB_WORKSPACE/arclet-ios-source"
-          xcodebuild -project ArcletPad.xcodeproj -target ArcletPad -configuration Release -sdk iphoneos -arch arm64 \
-            CODE_SIGNING_ALLOWED=NO CONFIGURATION_BUILD_DIR="$BUILD" SWIFT_ACTIVE_COMPILATION_CONDITIONS=ARCLET_EMBEDDED_QEMU \
+          conditions=ARCLET_EMBEDDED_QEMU
+          if [[ "$ARCLET_APPLE_SDK" == iphonesimulator ]]; then
+            conditions="$conditions ARCLET_SIM_STORE_TEST"
+          fi
+          xcodebuild -project ArcletPad.xcodeproj -target ArcletPad -configuration Release -sdk "$ARCLET_APPLE_SDK" -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO CONFIGURATION_BUILD_DIR="$BUILD" SWIFT_ACTIVE_COMPILATION_CONDITIONS="$conditions" \
             LD_RUNPATH_SEARCH_PATHS='@executable_path/Frameworks' build
           APP="$BUILD/ArcletPad.app"
           xcrun otool -L "$APP/ArcletPad" | tee "$BUILD/app-links.txt"
@@ -772,7 +812,7 @@ jobs:
             exit 1
           fi
           xcrun vtool -show-build "$APP/ArcletPad" | tee "$BUILD/app-platform.txt"
-          grep -Eq 'platform[[:space:]]+IOS' "$BUILD/app-platform.txt"
+          grep -Eq "platform[[:space:]]+${ARCLET_MACH_PLATFORM}[[:space:]]*$" "$BUILD/app-platform.txt"
           grep -Eq 'minos[[:space:]]+15\.0' "$BUILD/app-platform.txt"
           ditto "$FRAMEWORKS" "$APP/Frameworks"
           cp "$RUNNER_TEMP/studio-s3-factory.bin" "$APP/studio-s3-factory.bin"
@@ -782,7 +822,31 @@ jobs:
             test -s "$APP/studio-s3-diagnostic-factory.bin"
           fi
           echo "iOS 15 test app includes the signed release channel Studio S3 factory and embedded runtime frameworks."
+      - name: Run real iPhone Simulator Store test
+        if: inputs.simulator_store_test
+        working-directory: arclet-ios-source
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/arclet-app-build/ArcletPad.app"
+          test -s "$APP/studio-s3-diagnostic-factory.bin"
+          # Simulator app and embedded dynamic frameworks use ordinary local ad-hoc
+          # signatures after install_name_tool makes the final binary changes.
+          for fw in "$APP"/Frameworks/*.framework; do
+            codesign --force --sign - "$fw"
+          done
+          codesign --force --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+          python3 tools/run-ios-simulator-store.py --app "$APP" --log "$RUNNER_TEMP/Arclet-Simulator-Boot.txt"
+      - name: Upload private Simulator boot log
+        if: always() && inputs.simulator_store_test
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArcletPad-iPhoneSimulator-Store
+          path: ${{ runner.temp }}/Arclet-Simulator-Boot.txt
+          if-no-files-found: warn
+          retention-days: 7
       - name: Package and verify unsigned iPhoneOS IPA
+        if: ${{ !inputs.simulator_store_test }}
         run: |
           set -euo pipefail
           APP="$RUNNER_TEMP/arclet-app-build/ArcletPad.app"
@@ -814,6 +878,7 @@ jobs:
           fi
           echo 'Unsigned iPhoneOS IPA: ordinary iOS installation requires signing and provisioning.'
       - name: Upload unsigned IPA to the private Actions run
+        if: ${{ !inputs.simulator_store_test }}
         uses: actions/upload-artifact@v4
         with:
           name: ArcletPad-iOS15-arm64-unsigned

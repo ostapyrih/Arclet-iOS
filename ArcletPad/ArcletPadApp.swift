@@ -283,7 +283,52 @@ struct ConsoleView: View {
             if requestedLaunch && phase == .active { panel.pulseInput() }
         }
         .onDisappear { panel.active(false) }
+#if targetEnvironment(simulator) && ARCLET_SIM_STORE_TEST
+        .task {
+            guard ProcessInfo.processInfo.environment["ARCLET_SIM_STORE_TEST"] == "1" else { return }
+            await runSimulatorStoreCheck()
+        }
+#endif
     }
+
+#if targetEnvironment(simulator) && ARCLET_SIM_STORE_TEST
+    @MainActor private func runSimulatorStoreCheck() async {
+        guard !requestedLaunch,
+              Bundle.main.url(forResource: "studio-s3-diagnostic-factory", withExtension: "bin") != nil else { return }
+        // Only a dedicated simulator build, on a fresh CI simulator, reads this
+        // flag. Use the same startup and button-pulse path as the real UI.
+        UserDefaults.standard.set(true, forKey: "bootNetworkDiagnosticGuest")
+        requestedLaunch = true
+        panel.startEmbeddedGuest()
+        panel.active(phase == .active)
+
+        let log = ArcletBootLog.shared
+        let support = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                   appropriateFor: nil, create: false)
+        let url = support?.appendingPathComponent("Arclet-Boot.txt")
+        let deadline = DispatchTime.now().uptimeNanoseconds + 210_000_000_000
+        while !Task.isCancelled && DispatchTime.now().uptimeNanoseconds < deadline {
+            let text = url.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+            if text.contains("[netdiag] service=worker stage=store_end ")
+                && text.contains("First nonblank framebuffer received") {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        guard !Task.isCancelled, DispatchTime.now().uptimeNanoseconds < deadline else {
+            log.write("Simulator Store: initial catalog deadline")
+            return
+        }
+        log.write("Simulator Store: driving launcher controls")
+        // Fresh profile: confirm English, move from Games to Store, open the
+        // card, then confirm Install. A new pulse follows each release window.
+        for button in [KodeckKey.a, .right, .a, .a] {
+            guard !Task.isCancelled else { return }
+            panel.activateButton(button)
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+    }
+#endif
 
     private var screen: some View {
         ZStack {
