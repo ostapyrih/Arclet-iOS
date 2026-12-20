@@ -69,6 +69,34 @@ int main(void)
     for (int i = 0; i < 80; ++i) {
         feed(&state, "[netdiag] service=worker stage=store_start elapsed_ms=1 status=0\n");
     }
-    assert(count == 64 && state.suppressed == 43);
+    assert(count == 67 && state.suppressed == 40);
+    FILE *fixture = fopen("Tests/Fixtures/store-acceptance-50658791398-prefix.txt", "r");
+    assert(fixture);
+    count = summaries = 0;
+    state = (ArcletNetDiag){0};
+    char row[128];
+    while (fgets(row, sizeof(row), fixture)) {
+        feed(&state, row);
+    }
+    assert(!ferror(fixture));
+    fclose(fixture);
+    assert(count == 64);
+    assert(state.lifecycle[0] == 1 && state.lifecycle[1] == 1);
+    // Fill the now-independent remaining ordinary space and flood one stage.
+    for (unsigned n = 0; n < 128; ++n) {
+        feed(&state, "[netdiag] service=http stage=open_start elapsed_ms=1 status=0\n");
+        feed(&state, "[netdiag] service=system_store stage=dequeued elapsed_ms=1 status=0\n");
+        feed(&state, "[netdiag] service=system_store stage=verify_end elapsed_ms=1 status=0 path=private\n");
+    }
+    assert(state.emitted == 64 && count == 70);
+    assert(state.lifecycle[2] == 4 && state.lifecycle[6] == 0);
+    feed(&state, "[netdiag] service=system_store stage=worker_start elapsed_ms=10 status=0\n");
+    feed(&state, "[netdiag] service=system_store stage=download_start elapsed_ms=20 status=0\n");
+    feed(&state, "[netdiag] service=system_store stage=download_end elapsed_ms=30 status=200\n");
+    feed(&state, "[netdiag] service=system_store stage=verify_end elapsed_ms=40 status=0\n");
+    feed(&state, "[netdiag] service=system_store stage=worker_end elapsed_ms=50 status=0\n");
+    assert(count == 75 && state.lifecycle[3] == 1 && state.lifecycle[4] == 1 &&
+           state.lifecycle[5] == 1 && state.lifecycle[6] == 1 && state.lifecycle[7] == 1);
+    assert(strcmp(last, "[netdiag] service=system_store stage=worker_end elapsed_ms=50 status=0") == 0);
     return 0;
 }

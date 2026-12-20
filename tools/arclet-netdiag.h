@@ -9,11 +9,15 @@
 #include <stdio.h>
 #include <string.h>
 
+enum { ARCLET_NETDIAG_ORDINARY_LIMIT = 64, ARCLET_NETDIAG_HEARTBEAT_LIMIT = 12,
+       ARCLET_NETDIAG_LIFECYCLE_PER_STAGE = 4, ARCLET_NETDIAG_LIFECYCLE_STAGES = 8 };
+
 typedef void (*ArcletNetDiagEmit)(const char *);
 typedef struct {
     char line[128];
     size_t count;
     unsigned emitted, heartbeats, suppressed;
+    unsigned lifecycle[ARCLET_NETDIAG_LIFECYCLE_STAGES];
     bool discard;
 } ArcletNetDiag;
 
@@ -70,6 +74,24 @@ static bool arclet_netdiag_uint(const char **cursor, uint32_t limit, uint32_t *o
     return true;
 }
 
+/* Keep a separate per-stage allowance: a flood of HTTP samples, heartbeats,
+ * or repeated early install markers cannot consume completion evidence. */
+static unsigned arclet_netdiag_lifecycle_slot(const ArcletNetDiagPair *pair)
+{
+    static const char *const stages[ARCLET_NETDIAG_LIFECYCLE_STAGES] = {
+        "queued", "accepted", "dequeued", "worker_start",
+        "download_start", "download_end", "verify_end", "worker_end",
+    };
+    if (strcmp(pair->service, "system_store") == 0) {
+        for (unsigned i = 0; i < ARCLET_NETDIAG_LIFECYCLE_STAGES; ++i) {
+            if (strcmp(pair->stage, stages[i]) == 0) {
+                return i;
+            }
+        }
+    }
+    return ARCLET_NETDIAG_LIFECYCLE_STAGES;
+}
+
 static void arclet_netdiag_line(ArcletNetDiag *diag, ArcletNetDiagEmit emit)
 {
     const char *p = diag->line;
@@ -102,7 +124,11 @@ static void arclet_netdiag_line(ArcletNetDiag *diag, ArcletNetDiagEmit emit)
             return;
         }
         bool heartbeat = store && (strcmp(pair->stage, "heartbeat") == 0 || strcmp(pair->stage, "ui_heartbeat") == 0);
-        if (diag->emitted >= 64 || (heartbeat && diag->heartbeats >= 12)) {
+        unsigned slot = arclet_netdiag_lifecycle_slot(pair);
+        bool critical = slot < ARCLET_NETDIAG_LIFECYCLE_STAGES;
+        if ((critical && diag->lifecycle[slot] >= ARCLET_NETDIAG_LIFECYCLE_PER_STAGE)
+                || (!critical && diag->emitted >= ARCLET_NETDIAG_ORDINARY_LIMIT)
+                || (heartbeat && diag->heartbeats >= ARCLET_NETDIAG_HEARTBEAT_LIMIT)) {
             if (diag->suppressed < 1024) {
                 unsigned n = ++diag->suppressed;
                 if ((n & (n - 1)) == 0) {
@@ -114,7 +140,11 @@ static void arclet_netdiag_line(ArcletNetDiag *diag, ArcletNetDiagEmit emit)
         }
         diag->heartbeats += heartbeat;
         snprintf(output, sizeof(output), "%s%u status=%lld", prefix_for_pair, (unsigned)elapsed, (long long)status);
-        ++diag->emitted;
+        if (critical) {
+            ++diag->lifecycle[slot];
+        } else {
+            ++diag->emitted;
+        }
         emit(output);  /* Only constants and parsed bounded numbers, never UART text. */
         return;
     }
