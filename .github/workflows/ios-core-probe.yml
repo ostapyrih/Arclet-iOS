@@ -16,7 +16,7 @@ on:
         type: string
         required: false
   push:
-    branches: [main, ios-alpha11-netdiag]
+    branches: [main, ios-alpha11-netdiag, ios-simulator-store-test]
     paths:
       - '.github/workflows/ios-core-probe.yml'
       - 'ArcletPad/**'
@@ -62,9 +62,9 @@ jobs:
           "$RUNNER_TEMP/arclet-touch-tests"
       - name: Select a matching Apple SDK and sysroot
         env:
-          STORE_SIMULATOR: ${{ inputs.simulator_store_test }}
-          ARTIFACT_ID: ${{ inputs.diagnostic_artifact_id }}
-          MANIFEST_SHA256: ${{ inputs.diagnostic_manifest_sha256 }}
+          STORE_SIMULATOR: ${{ inputs.simulator_store_test || (github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') }}
+          ARTIFACT_ID: ${{ inputs.diagnostic_artifact_id || ((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') && '17368193789') || '' }}
+          MANIFEST_SHA256: ${{ inputs.diagnostic_manifest_sha256 || ((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') && '06e7036b82c3d9e80739dcffbf3a9dc212be795c8e32ed33730670674a99da8d') || '' }}
         run: |
           set -euo pipefail
           xcodebuild -version
@@ -102,12 +102,12 @@ jobs:
           python3 tools/stage-studio-factory.py --openssl "$(brew --prefix openssl@3)/bin/openssl" \
             --output "$RUNNER_TEMP/studio-s3-factory.bin"
       - name: Verify the optional signed diagnostic package
-        if: ${{ inputs.diagnostic_artifact_id != '' || inputs.diagnostic_manifest_sha256 != '' }}
+        if: ${{ inputs.diagnostic_artifact_id != '' || inputs.diagnostic_manifest_sha256 != '' || (github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') }}
         working-directory: arclet-ios-source
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ inputs.diagnostic_artifact_id }}
-          MANIFEST_SHA256: ${{ inputs.diagnostic_manifest_sha256 }}
+          ARTIFACT_ID: ${{ inputs.diagnostic_artifact_id || ((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') && '17368193789') || '' }}
+          MANIFEST_SHA256: ${{ inputs.diagnostic_manifest_sha256 || ((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') && '06e7036b82c3d9e80739dcffbf3a9dc212be795c8e32ed33730670674a99da8d') || '' }}
         run: |
           set -euo pipefail
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
@@ -823,7 +823,7 @@ jobs:
           fi
           echo "iOS 15 test app includes the signed release channel Studio S3 factory and embedded runtime frameworks."
       - name: Run real iPhone Simulator Store test
-        if: inputs.simulator_store_test
+        if: inputs.simulator_store_test || (github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test')
         working-directory: arclet-ios-source
         run: |
           set -euo pipefail
@@ -838,7 +838,7 @@ jobs:
           codesign --verify --deep --strict "$APP"
           python3 tools/run-ios-simulator-store.py --app "$APP" --log "$RUNNER_TEMP/Arclet-Simulator-Boot.txt"
       - name: Upload private Simulator boot log
-        if: always() && inputs.simulator_store_test
+        if: always() && (inputs.simulator_store_test || (github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test'))
         uses: actions/upload-artifact@v4
         with:
           name: ArcletPad-iPhoneSimulator-Store
@@ -846,7 +846,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - name: Package and verify unsigned iPhoneOS IPA
-        if: ${{ !inputs.simulator_store_test }}
+        if: ${{ !(inputs.simulator_store_test || (github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test')) }}
         run: |
           set -euo pipefail
           APP="$RUNNER_TEMP/arclet-app-build/ArcletPad.app"
@@ -878,7 +878,7 @@ jobs:
           fi
           echo 'Unsigned iPhoneOS IPA: ordinary iOS installation requires signing and provisioning.'
       - name: Upload unsigned IPA to the private Actions run
-        if: ${{ !inputs.simulator_store_test }}
+        if: ${{ !(inputs.simulator_store_test || (github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test')) }}
         uses: actions/upload-artifact@v4
         with:
           name: ArcletPad-iOS15-arm64-unsigned
