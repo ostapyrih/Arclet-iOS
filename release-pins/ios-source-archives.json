@@ -1,0 +1,67 @@
+{
+  "berkeley-softfloat-3": {
+    "bytes": 148741,
+    "sha256": "faae889814ea6a292f7ca03d9b36e6c7e95bab2a64777804883cc822b8d48757",
+    "url": "https://codeload.github.com/qemu/berkeley-softfloat-3/tar.gz/b64af41c3276f97f0e181920400ee056b9c88037"
+  },
+  "berkeley-testfloat-3": {
+    "bytes": 139308,
+    "sha256": "e7a09d51dc7e96cb8422c919c85fc3833d4f788567638c9162ef5cd7db59b1df",
+    "url": "https://codeload.github.com/qemu/berkeley-testfloat-3/tar.gz/e7af9751d9f9fd3b47911f51a5cfd08af256a9ab"
+  },
+  "dtc": {
+    "bytes": 205556,
+    "sha256": "e115f987eec23a1ba25150a46ced1675de3716072d3b4905afb3a9cda0f007c7",
+    "url": "https://codeload.github.com/qemu/dtc/tar.gz/b6910bec11614980a21e46fbccc35934b671bd81"
+  },
+  "gettext-libintl": {
+    "bytes": 26861674,
+    "sha256": "ec1705b1e969b83a9f073144ec806151db88127f5e40fe5a94cb6c8fa48996a0",
+    "url": "https://ftp.gnu.org/gnu/gettext/gettext-0.22.5.tar.gz"
+  },
+  "glib": {
+    "bytes": 9819703,
+    "sha256": "90daf88d3cf199764a8f00f5086f1d6095e1ccc2adbdf519614fbeec598c84fa",
+    "url": "https://codeload.github.com/GNOME/glib/tar.gz/a429e56523f5b4565fe373a1138ccfd2d3d24f24"
+  },
+  "keycodemapdb": {
+    "bytes": 29580,
+    "sha256": "d014b53382dbb17b8196ad12f50de7f20d0ef1b9f7d54b0be51a6cbb14209195",
+    "url": "https://codeload.github.com/qemu/keycodemapdb/tar.gz/f5772a62ec52591ff6870b7e8ef32482371f22c6"
+  },
+  "libffi": {
+    "bytes": 598305,
+    "sha256": "643ed7896c98e1cfc6649d8540f2cd0404b279ec0e3cc636bdf741ce1620d71f",
+    "url": "https://codeload.github.com/libffi/libffi/tar.gz/d2c78d2ebbd9e65401095c6a2f281fe5132f028b"
+  },
+  "libgcrypt": {
+    "file": "libgcrypt-1.12.5.tar.bz2",
+    "sha256": "e44f3071bd66b6b06b7982af42bef28001984f7ea240f9fa74b575202686cbdd",
+    "url": "https://gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.5.tar.bz2"
+  },
+  "libgpg-error": {
+    "file": "libgpg-error-1.62.tar.bz2",
+    "sha256": "d83366a8b18ed79fcd8225bf5711bf7091edde40728b6a490b8ad0a7c012efd7",
+    "url": "https://gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.62.tar.bz2"
+  },
+  "libiconv": {
+    "bytes": 5166734,
+    "sha256": "e6a1b1b589654277ee790cce3734f07876ac4ccfaecbee8afa0b649cf529cc04",
+    "url": "https://ftp.gnu.org/gnu/libiconv/libiconv-1.16.tar.gz"
+  },
+  "libslirp": {
+    "bytes": 120581,
+    "sha256": "bf23eaa44c23ea9d93afd4660597d2a71e203fcad2803dd0c03ec5bced247af4",
+    "url": "https://codeload.github.com/utmapp/libslirp/tar.gz/5ac17660a76e321c37e6dca2e3c04d9d7d2b7ff4"
+  },
+  "pixman": {
+    "bytes": 891291,
+    "sha256": "a7592bef0156d7c27545487a52245669b00cf7e70054505381cff2136d890ca8",
+    "url": "https://www.cairographics.org/releases/pixman-0.38.0.tar.gz"
+  },
+  "zstd": {
+    "bytes": 1952167,
+    "sha256": "2a7b7e5d3f8c759894f0fea9917a590733600574d20cb53f3be827c7c62862e1",
+    "url": "https://codeload.github.com/meta/zstd/tar.gz/e47e674cd09583ff0503f0f6defd6d23d8b718d3"
+  }
+}

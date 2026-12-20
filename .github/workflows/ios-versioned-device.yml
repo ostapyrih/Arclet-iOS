@@ -1,0 +1,29 @@
+name: Verify iPhoneOS Studio S3 0.2.9 candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_reviewed_device:
+        type: boolean
+        default: false
+      device_release_review:
+        type: string
+        required: false
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: arclet-ios-simulator-and-device
+  cancel-in-progress: false
+
+jobs:
+  device:
+    if: github.repository == 'ostapyrih/Arclet-iOS' && github.ref_name == 'main'
+    uses: ./.github/workflows/ios-native-target.yml
+    with:
+      reviewed_device_guest: true
+      publish_reviewed_device: ${{ inputs.publish_reviewed_device }}
+      device_release_review: ${{ inputs.device_release_review }}
+      simulator_store_test: false

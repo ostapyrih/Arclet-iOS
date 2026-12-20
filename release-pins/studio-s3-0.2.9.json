@@ -1,0 +1,12 @@
+{
+  "tag": "studio-s3-v0.2.9",
+  "run": 50693414894,
+  "commit": "e399e5b2d24f689efcaca3b77e0e3d9741b5c868",
+  "review": "Radio-free Studio S3 source and dependency review, Arclet producer run 50693414894; public immutable guest package and its matching sources approved for Arclet-iOS",
+  "guest_sha256": "1f94957bcff1fe2f955a057217a5f36a11f37bc4412ebb8bc77da458aecd5f58",
+  "manifest_sha256": "04e70dec67eb86949bcb43b5986b0f015bd3f4a118eb1b32f381f54afabb221e",
+  "factory_sha256": "76b3c19ded8cb1b33783f95476240b54a18dc017752690d03cacf723e305f18c",
+  "link_sha256": "eb00291b8598abdc30e47c5e984007c2512cab30affa828c65986d3463da08f8",
+  "hal_sha256": "7c026dd793b4c03af47039b628f8f411aa1eaee605ce35b24c1b3b082c562bdf",
+  "source_sha256": "b78d07ff198106de0e4ed6c51ee7c71cf16236e3099e5e4e2c2583f94cbef363"
+}

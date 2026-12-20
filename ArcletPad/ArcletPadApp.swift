@@ -855,7 +855,7 @@ private final class ArcletNative: @unchecked Sendable {
         let size = 393_216
         let digest = "b5c7090cc22efce51c1323cef31ca96fcd673a5b1d1b1017e219d393f2659913"
         let name = "esp32s3_rev0_rom"
-        let source = URL(string: "https://raw.githubusercontent.com/espressif/qemu/7411393a2f61e6f0b05af00276d30780769e08390/pc-bios/esp32s3_rev0_rom.bin")!
+        let source = URL(string: "https://raw.githubusercontent.com/espressif/qemu/7411393a2f61e6f0b05af00276d30780769e0839/pc-bios/esp32s3_rev0_rom.bin")!
         func valid(_ bytes: Data) -> Bool {
             bytes.count == size && SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined() == digest
         }

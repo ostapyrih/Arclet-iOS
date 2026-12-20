@@ -3,6 +3,15 @@ name: iOS ARM64 emulator-core compile probe
 on:
   workflow_call:
     inputs:
+      reviewed_device_guest:
+        type: boolean
+        default: false
+      publish_reviewed_device:
+        type: boolean
+        default: false
+      device_release_review:
+        type: string
+        default: ""
       simulator_store_test:
         type: boolean
         default: false
@@ -13,10 +22,6 @@ on:
         type: string
         required: false
 
-permissions:
-  contents: read
-  actions: read
-
 jobs:
   factory-contract:
     runs-on: ubuntu-latest
@@ -24,6 +29,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Require release review before publishing a device build
+        if: inputs.publish_reviewed_device
+        env:
+          REVIEW: ${{ inputs.device_release_review }}
+          GUEST: ${{ inputs.reviewed_device_guest }}
+          SIMULATOR: ${{ inputs.simulator_store_test }}
+        run: |
+          set -euo pipefail
+          [[ "$GUEST" == true && "$SIMULATOR" == false && -n "$REVIEW" ]]
+      - name: Require pinned signed guest and source review before reserving macOS
+        if: inputs.reviewed_device_guest
+        run: |
+          set -o pipefail
+          curl -fsSL --retry 2 --max-filesize 1048576 https://api.github.com/repos/ostapyrih/Arclet/releases/tags/studio-s3-v0.2.9 \
+            -o "$RUNNER_TEMP/guest-release.json"
+          python3 tools/verify-studio-release-pin.py release-pins/studio-s3-0.2.9.json "$RUNNER_TEMP/guest-release.json"
       - run: python3 tools/test-studio-factory.py
       - run: python3 tools/test-ios-simulator-store.py
       - run: python3 tools/test-ios-simulator-sntp-fixture.py
@@ -99,12 +120,17 @@ jobs:
       - name: Select a matching Apple SDK and sysroot
         env:
           STORE_SIMULATOR: ${{ inputs.simulator_store_test }}
+          REVIEWED_DEVICE_GUEST: ${{ inputs.reviewed_device_guest }}
           ARTIFACT_ID: ${{ inputs.diagnostic_artifact_id }}
           MANIFEST_SHA256: ${{ inputs.diagnostic_manifest_sha256 }}
         run: |
           set -euo pipefail
           xcodebuild -version
-          [[ "$ARTIFACT_ID" == 17368193789 && "$MANIFEST_SHA256" == 06e7036b82c3d9e80739dcffbf3a9dc212be795c8e32ed33730670674a99da8d ]]
+          if [[ "$REVIEWED_DEVICE_GUEST" == true ]]; then
+            [[ "$STORE_SIMULATOR" == false ]]
+          else
+              [[ "$ARTIFACT_ID" == 17368193789 && "$MANIFEST_SHA256" == 06e7036b82c3d9e80739dcffbf3a9dc212be795c8e32ed33730670674a99da8d ]]
+          fi
           if [[ "$STORE_SIMULATOR" == true ]]; then
             [[ "$(uname -m)" == arm64 ]]
             [[ "$MANIFEST_SHA256" =~ ^[a-f0-9]{64}$ ]]
@@ -133,7 +159,31 @@ jobs:
           } >> "$GITHUB_ENV"
           xcrun --sdk "$sdk" --show-sdk-path
           brew install ninja pkgconf openssl@3
+      - name: Verify pinned 0.2.9 release, exact guest factory and source provenance
+        if: inputs.reviewed_device_guest
+        working-directory: arclet-ios-source
+        run: |
+          set -euo pipefail
+          package="$RUNNER_TEMP/official-device-guest"
+          mkdir "$package"
+          pin=release-pins/studio-s3-0.2.9.json
+          base=https://github.com/ostapyrih/Arclet/releases/download/studio-s3-v0.2.9
+          curl -fsSL --retry 2 --max-filesize 1048576 https://api.github.com/repos/ostapyrih/Arclet/releases/tags/studio-s3-v0.2.9 \
+            -o "$package/release.json"
+          python3 tools/verify-studio-release-pin.py "$pin" "$package/release.json"
+          for name in Studio-S3-device-link.json Studio-S3-hal-closure.json; do
+            curl -fsSL --retry 2 --max-filesize 1048576 "$base/$name" -o "$package/$name"
+          done
+          curl -fsSL --retry 2 --max-filesize 33554432 "$base/studio-s3-signed-release.zip" -o "$package/studio-s3-signed-release.zip"
+          python3 tools/verify-studio-release-pin.py "$pin" "$package/release.json" "$package" > "$package/pins"
+          manifest=$(sed -n '1p' "$package/pins")
+          factory=$(sed -n '2p' "$package/pins")
+          python3 tools/stage-studio-factory.py --openssl "$(brew --prefix openssl@3)/bin/openssl" \
+            --archive "$package/studio-s3-signed-release.zip" --manifest-sha256 "$manifest" \
+            --output "$RUNNER_TEMP/studio-s3-factory.bin"
+          echo "$factory  $RUNNER_TEMP/studio-s3-factory.bin" | shasum -a 256 -c -
       - name: Verify the exact officially signed fixed guest and source provenance
+        if: '!inputs.reviewed_device_guest'
         working-directory: arclet-ios-source
         env:
           GH_TOKEN: ${{ github.token }}
@@ -963,6 +1013,46 @@ jobs:
             ${{ runner.temp }}/public-simulator-summary/SNTP-summary.txt
           if-no-files-found: warn
           retention-days: 7
+      - name: Stage same-run reviewed host source archives and third-party notices
+        if: inputs.reviewed_device_guest
+        working-directory: arclet-ios-source
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/arclet-ios-corresponding-source"
+          python3 tools/stage-ios-source-notices.py --pins release-pins/ios-source-archives.json --output "$out" --gcrypt-build-dir "$RUNNER_TEMP/arclet-gcrypt"
+          mkdir -p "$RUNNER_TEMP/arclet-dependency-notices"
+          ditto "$out/notices" "$RUNNER_TEMP/arclet-dependency-notices/Upstream"
+          cp "$out/sources.json" "$RUNNER_TEMP/arclet-dependency-notices/source-hashes.json"
+          # The host repo contains our normal source and the pinned build workflow.
+          git archive --format=tar.gz --prefix=arclet-ios/ -o "$out/arclet-ios-host-source.tar.gz" HEAD
+          qemu="$GITHUB_WORKSPACE/esp-qemu"
+          git -C "$qemu" diff --binary HEAD -- . > "$out/arclet-qemu-build-patches.patch"
+          mkdir -p "$out/generated-qemu-source/hw/display" "$out/generated-qemu-source/system"
+          cp "$qemu/hw/display/arclet-frame-contract.h" "$out/generated-qemu-source/hw/display/"
+          cp "$qemu/system/arclet-ios-entry.c" "$qemu/system/arclet-netdiag.h" "$out/generated-qemu-source/system/"
+          for notice in LICENSE COPYING COPYING.LIB; do
+            cp "$qemu/$notice" "$RUNNER_TEMP/arclet-dependency-notices/QEMU-$notice"
+          done
+          # Preserve corresponding source, without bundling unreviewed upstream BIOS/ROM blobs.
+          git -C "$qemu" rev-parse HEAD > "$out/qemu-upstream-commit.txt"
+          git -C "$qemu" archive --format=tar.gz --prefix=qemu/ -o "$out/qemu-base-source-no-bios.tar.gz" HEAD -- . ':(exclude)pc-bios' ':(exclude)roms'
+          mkdir -p "$out/generated-qemu-source/pc-bios"
+          git -C "$qemu" show HEAD:pc-bios/meson.build > "$out/generated-qemu-source/pc-bios/meson.build"
+          printf '%s\n' \
+            'Base QEMU source: qemu-base-source-no-bios.tar.gz; pin is recorded in qemu-upstream-commit.txt.' \
+            'Apply arclet-qemu-build-patches.patch to the base and add generated-qemu-source to match this build.' \
+            'The host archive contains .github/workflows/ios-native-target.yml with the exact compiler/configure/link steps; upstream source/licences and Meson dependency snapshots are in sources/ and notices/.' \
+            'Unshipped upstream roms/ and pc-bios/ blobs are intentionally excluded; if the full original tree is needed for configure, use the exact Espressif QEMU checkout recorded by the workflow.' \
+            > "$out/QEMU-REBUILD.txt"
+          git -C "$qemu" diff --name-only HEAD
+          cp /dev/null "$RUNNER_TEMP/arclet-dependency-notices/COMPONENTS.txt"
+          printf '%s\n' \
+            'Arclet-iOS original source: MIT, see Arclet-iOS-LICENSE.' \
+            'Bundled QEMU and bridge: retain the accompanying QEMU license and component-specific terms.' \
+            'Bundled Studio S3 guest: separately licensed firmware, see matching versioned Arclet release source and notices.' \
+            'Individual libraries: see Upstream and source-hashes.json; redistribution requires matching source.' \
+            >> "$RUNNER_TEMP/arclet-dependency-notices/COMPONENTS.txt"
+          cp LICENSE "$RUNNER_TEMP/arclet-dependency-notices/Arclet-iOS-LICENSE"
       - name: Package and verify unsigned iPhoneOS IPA
         if: ${{ !inputs.simulator_store_test }}
         run: |
@@ -995,6 +1085,36 @@ jobs:
             test ! -e "$PACKED/studio-s3-diagnostic-factory.bin"
           fi
           echo 'Unsigned iPhoneOS IPA: ordinary iOS installation requires signing and provisioning.'
-      - name: Confirm device IPA is not distributed by this public workflow
-        if: ${{ !inputs.simulator_store_test }}
-        run: echo "Device IPA verification only; binary upload blocked until version-matched redistribution evidence is reviewed."
+      - name: Reject unreviewed binaries and missing matching sources or notices
+        if: inputs.reviewed_device_guest
+        working-directory: arclet-ios-source
+        run: |
+          set -euo pipefail
+          release="$RUNNER_TEMP/arclet-ios-corresponding-source"
+          python3 tools/inventory-ios-release.py "$RUNNER_TEMP/ArcletPad-iOS15-arm64-unsigned.ipa" "$release" release-pins/studio-s3-0.2.9.json > "$RUNNER_TEMP/iOS-release-inventory.json"
+          cp "$RUNNER_TEMP/iOS-release-inventory.json" "$release/"
+          cp -a "$RUNNER_TEMP/arclet-dependency-notices" "$release/BundleNotices"
+          cp release-pins/studio-s3-0.2.9.json "$release/"
+          tar -czf "$RUNNER_TEMP/ArcletPad-iOS15-corresponding-source.tar.gz" -C "$release" .
+      - name: Publish reviewed IPA and same-run sources to GitHub Releases only
+        if: inputs.reviewed_device_guest && inputs.publish_reviewed_device
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW: ${{ inputs.device_release_review }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == ostapyrih/Arclet-iOS && -n "$REVIEW" ]]
+          tag=arclet-ios-studio-s3-0.2.9
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$tag" <<< "$existing"; then exit 1; fi
+          cd "$RUNNER_TEMP"
+          shasum -a 256 ArcletPad-iOS15-arm64-unsigned.ipa ArcletPad-iOS15-corresponding-source.tar.gz iOS-release-inventory.json > SHA256SUMS
+          printf '%s\n' \
+            'Unsigned iPhoneOS arm64 build for iOS 15+. Ordinary Apple signing and provisioning are needed for installation.' \
+            'Includes Studio S3 0.2.9, with original component licensing retained. The source archive includes the QEMU port, rebuild recipe and accompanying notices; the versioned Arclet release supplies the matching guest sources.' \
+            'iOS Simulator Store previously passed; physical iPhone performance and installed-game behavior remain to be verified.' \
+            "Source and notice review: $REVIEW" > Notes.md
+          gh release create "$tag" ArcletPad-iOS15-arm64-unsigned.ipa ArcletPad-iOS15-corresponding-source.tar.gz iOS-release-inventory.json SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title 'Arclet iPhone preview · Studio S3 0.2.9' --notes-file Notes.md
+      - name: Keep verification-only IPA on runner
+        if: '!inputs.simulator_store_test && !inputs.publish_reviewed_device'
+        run: echo "Device IPA verification only; binary upload remains disabled without the approved release path."
