@@ -73,6 +73,53 @@ jobs:
             esac
             chmod +x "$PREFIX$name"
           done
+          # Espressif requires Libgcrypt for ESP32-S3 peripherals.
+          ROOT=$(cd "$PKG_CONFIG_LIBDIR/../.." && pwd)
+          sources="$RUNNER_TEMP/arclet-gcrypt"
+          mkdir -p "$sources"
+          (
+            cd "$sources"
+            curl -fsSLo libgpg-error-1.62.tar.bz2 --retry 2 https://gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.62.tar.bz2
+            curl -fsSLo libgcrypt-1.12.5.tar.bz2 --retry 2 https://gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.5.tar.bz2
+            printf '%s\n' \
+              'd83366a8b18ed79fcd8225bf5711bf7091edde40728b6a490b8ad0a7c012efd7  libgpg-error-1.62.tar.bz2' \
+              'e44f3071bd66b6b06b7982af42bef28001984f7ea240f9fa74b575202686cbdd  libgcrypt-1.12.5.tar.bz2' | shasum -a 256 -c -
+            tar -xjf libgpg-error-1.62.tar.bz2
+            tar -xjf libgcrypt-1.12.5.tar.bz2
+            export CC="$PREFIX"gcc CXX="$PREFIX"g++ AR="$PREFIX"ar RANLIB="$PREFIX"ranlib
+            export CFLAGS="-O2" LDFLAGS="-Wl,-headerpad_max_install_names"
+            export PKG_CONFIG="$(command -v pkg-config)"
+            unset PKG_CONFIG_PATH
+            (
+              cd libgpg-error-1.62
+              build=$(find . -type f -name config.guess -print -quit)
+              ./configure --build="$(sh "$build")" --host=aarch64-apple-darwin \
+                --prefix="$ROOT" --enable-shared --disable-static --disable-nls \
+                --disable-doc --disable-tests --disable-tools
+              make -j 4
+              make install
+            )
+            (
+              cd libgcrypt-1.12.5
+              build=$(find . -type f -name config.guess -print -quit)
+              export GPGRT_CONFIG="$ROOT/bin/gpgrt-config"
+              export PATH="$ROOT/bin:$PATH"
+              ./configure --build="$(sh "$build")" --host=aarch64-apple-darwin \
+                --prefix="$ROOT" --with-libgpg-error-prefix="$ROOT" \
+                --enable-shared --disable-static --disable-asm --disable-doc
+              make -j 4
+              make install
+            )
+            mkdir -p "$RUNNER_TEMP/arclet-dependency-notices"
+            cp libgpg-error-1.62/COPYING.LIB "$RUNNER_TEMP/arclet-dependency-notices/Libgpg-error-LGPL.txt"
+            cp libgcrypt-1.12.5/COPYING.LIB "$RUNNER_TEMP/arclet-dependency-notices/Libgcrypt-LGPL.txt"
+            printf '%s\n' \
+              'Libgcrypt 1.12.5: https://gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.5.tar.bz2' \
+              'Libgpg-error 1.62: https://gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.62.tar.bz2' \
+              > "$RUNNER_TEMP/arclet-dependency-notices/Sources.txt"
+          )
+          pkg-config --modversion libgcrypt
+          pkg-config --modversion gpg-error
           mkdir -p esp-qemu/ios-build
           cd esp-qemu/ios-build
           export PKG_CONFIG="$(command -v pkg-config)"
@@ -467,7 +514,7 @@ jobs:
           ''')
           PY
           ../configure --cross-prefix="$PREFIX" --cpu=aarch64 --target-list=xtensa-softmmu \
-            --enable-tcg-interpreter --disable-docs \
+            --enable-tcg-interpreter --enable-gcrypt --disable-docs \
             --disable-werror --disable-gtk --disable-cocoa --disable-sdl --disable-coreaudio --disable-vnc --disable-opengl --disable-virglrenderer \
             --enable-slirp --disable-slirp-smbd --disable-modules --disable-tools || { tail -100 meson-logs/meson-log.txt 2>/dev/null || true; exit 1; }
       - name: Cross-compile the Xtensa guest core
@@ -476,7 +523,12 @@ jobs:
           cd esp-qemu/ios-build
           grep -E '^#define[[:space:]]+CONFIG_TCG_INTERPRETER([[:space:]]+1)?[[:space:]]*$' config-host.h || { echo "::error::Not an interpreter build"; exit 1; }
           grep -E '^#define[[:space:]]+CONFIG_SLIRP([[:space:]]+1)?[[:space:]]*$' config-host.h || { echo "::error::User-mode networking not built"; exit 1; }
+          grep -Eq '^#define[[:space:]]+CONFIG_GCRYPT([[:space:]]+1)?[[:space:]]*$' config-host.h
           ninja -k 0 -j 4 libarclet-qemu-ios.dylib
+          strings -a libarclet-qemu-ios.dylib > arclet-device-types.txt
+          for type in aes rsa ds xts_aes; do
+            grep -Fx "misc.esp32s3.$type" arclet-device-types.txt
+          done
           xcrun vtool -show-build libarclet-qemu-ios.dylib | tee platform.txt
           grep -Eq 'platform[[:space:]]+IOS' platform.txt
           grep -Eq 'minos[[:space:]]+15\.0' platform.txt
@@ -598,6 +650,7 @@ jobs:
           IPA="$RUNNER_TEMP/ArcletPad-iOS15-arm64-unsigned.ipa"
           test -z "$(find "$APP" \( -name esp32s3_rev0_rom.bin -o -name embedded.mobileprovision \) -print)"
           mkdir -p "$STAGE/Payload"
+          ditto "$RUNNER_TEMP/arclet-dependency-notices" "$APP/DependencyNotices"
           ditto "$APP" "$STAGE/Payload/ArcletPad.app"
           (cd "$STAGE" && /usr/bin/zip -qr "$IPA" Payload)
           /usr/bin/unzip -tq "$IPA"
@@ -609,6 +662,8 @@ jobs:
           test -x "$PACKED/ArcletPad"
           test -x "$PACKED/Frameworks/ArcletQemu.framework/ArcletQemu"
           find "$PACKED/Frameworks" -maxdepth 1 -name 'libslirp*.framework' -print | grep libslirp
+          find "$PACKED/Frameworks" -maxdepth 1 -name 'libgcrypt*.framework' -print | grep libgcrypt
+          find "$PACKED/Frameworks" -maxdepth 1 -name 'libgpg_error*.framework' -print | grep libgpg_error
           diff -qr "$APP/Frameworks" "$PACKED/Frameworks"
           test -s "$PACKED/kodeck-factory.bin"
           cmp "$APP/kodeck-factory.bin" "$PACKED/kodeck-factory.bin"
