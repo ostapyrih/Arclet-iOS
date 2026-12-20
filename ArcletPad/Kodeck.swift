@@ -147,3 +147,13 @@ struct KodeckControlTracker<TouchID: Hashable> {
 
     mutating func reset() { owners.removeAll(); thumb = .zero }
 }
+
+enum StudioS3GuestStorage {
+    static func directory(in support: URL, diagnosticFactoryDigest: String?) -> URL {
+        guard let diagnosticFactoryDigest else {
+            return support.appendingPathComponent("StudioS3", isDirectory: true)
+        }
+        return support.appendingPathComponent("StudioS3Diagnostic", isDirectory: true)
+            .appendingPathComponent(diagnosticFactoryDigest, isDirectory: true)
+    }
+}
