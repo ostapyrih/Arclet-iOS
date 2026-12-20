@@ -800,26 +800,41 @@ private final class ArcletNative: @unchecked Sendable {
 
     nonisolated private static func guestArguments(progress: @Sendable (BootPhase) -> Void) async throws -> [String] {
         let fm = FileManager.default
-        let diagnostic = UserDefaults.standard.bool(forKey: "bootNetworkDiagnosticGuest") &&
-            Bundle.main.url(forResource: "studio-s3-diagnostic-factory", withExtension: "bin") != nil
-        ArcletBootLog.shared.write(diagnostic ? "Guest storage: network diagnostic (separate disk)" : "Guest storage: regular")
-        // The pre-unified Kodeck alpha used a different target and update channel.
-        // Leave its flash and saves intact; the Studio S3 guest owns a separate disk
-        // and keeps it across app updates and ordinary starts.
-        let base = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                              appropriateFor: nil, create: true).appendingPathComponent(diagnostic ? "StudioS3Diagnostic" : "StudioS3", isDirectory: true)
+        let flashBytes = 16 * 1024 * 1024
+        func readFactory(_ url: URL) throws -> Data {
+            let length = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard (1...flashBytes).contains(length) else { throw CocoaError(.fileReadCorruptFile) }
+            return try Data(contentsOf: url, options: .mappedIfSafe)
+        }
+        let diagnosticURL = UserDefaults.standard.bool(forKey: "bootNetworkDiagnosticGuest")
+            ? Bundle.main.url(forResource: "studio-s3-diagnostic-factory", withExtension: "bin") : nil
+        let diagnosticSeed = try diagnosticURL.map(readFactory)
+        let diagnosticDigest = diagnosticSeed.map { seed in
+            SHA256.hash(data: seed).map { String(format: "%02x", $0) }.joined()
+        }
+        if let diagnosticDigest {
+            ArcletBootLog.shared.write("Guest storage: network diagnostic factory sha256 " + diagnosticDigest)
+        } else {
+            ArcletBootLog.shared.write("Guest storage: regular")
+        }
+        let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                 appropriateFor: nil, create: true)
+        // Give each signed factory its own diagnostic disk; never replace any
+        // existing guest's flash or eFuse, including the old unkeyed diagnostic disk.
+        let base = StudioS3GuestStorage.directory(in: support, diagnosticFactoryDigest: diagnosticDigest)
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
         let flash = base.appendingPathComponent("flash.bin")
         let efuse = base.appendingPathComponent("efuse.bin")
-        let flashBytes = 16 * 1024 * 1024
         if !fm.fileExists(atPath: flash.path) {
-            let factory = diagnostic ? "studio-s3-diagnostic-factory" : "studio-s3-factory"
-            guard let seed = Bundle.main.url(forResource: factory, withExtension: "bin") else {
-                throw CocoaError(.fileNoSuchFile)
+            var image: Data
+            if let diagnosticSeed {
+                image = diagnosticSeed
+            } else {
+                guard let seed = Bundle.main.url(forResource: "studio-s3-factory", withExtension: "bin") else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+                image = try readFactory(seed)
             }
-            let length = try seed.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard (1...flashBytes).contains(length) else { throw CocoaError(.fileReadCorruptFile) }
-            var image = try Data(contentsOf: seed)
             image.append(Data(repeating: 0xff, count: flashBytes - image.count))
             try image.write(to: flash, options: .atomic)
         }
