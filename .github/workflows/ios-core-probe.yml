@@ -102,11 +102,13 @@ jobs:
             (
               cd libgcrypt-1.12.5
               build=$(find . -type f -name config.guess -print -quit)
+              # The iPhoneOS SDK does not declare getentropy. Select the upstream
+              # device backend, which reads the iOS kernel CPRNG via /dev/random.
               export GPGRT_CONFIG="$ROOT/bin/gpgrt-config"
               export PATH="$ROOT/bin:$PATH"
               ./configure --build="$(sh "$build")" --host=aarch64-apple-darwin \
                 --prefix="$ROOT" --with-libgpg-error-prefix="$ROOT" \
-                --enable-shared --disable-static --disable-asm --disable-doc
+                --enable-shared --disable-static --disable-asm --disable-doc --enable-random=linux
               make -j 4
               make install
             )
