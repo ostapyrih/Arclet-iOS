@@ -94,3 +94,17 @@ func verifyTouchLayout(_ size: CGSize) {
 verifyTouchLayout(CGSize(width: 667, height: 375)) // iPhone 6s landscape
 verifyTouchLayout(CGSize(width: 756, height: 369)) // iPhone 13 landscape, conservative safe area
 print("Kodeck landscape hit targets, multitouch, cancellation and full-radius thumb passed")
+
+let support = URL(fileURLWithPath: "/arclet-test-support", isDirectory: true)
+let regular = StudioS3GuestStorage.directory(in: support, diagnosticFactoryDigest: nil)
+let legacyDiagnostic = support.appendingPathComponent("StudioS3Diagnostic", isDirectory: true)
+let firstDigest = String(repeating: "a", count: 64)
+let secondDigest = String(repeating: "b", count: 64)
+let first = StudioS3GuestStorage.directory(in: support, diagnosticFactoryDigest: firstDigest)
+let second = StudioS3GuestStorage.directory(in: support, diagnosticFactoryDigest: secondDigest)
+precondition(regular == support.appendingPathComponent("StudioS3", isDirectory: true))
+precondition(first != legacyDiagnostic && first != regular && first != second)
+precondition(first.deletingLastPathComponent() == legacyDiagnostic)
+precondition(first.lastPathComponent == firstDigest)
+precondition(first == StudioS3GuestStorage.directory(in: support, diagnosticFactoryDigest: firstDigest))
+print("Studio S3 diagnostic factory generations are isolated from regular and existing disks")
