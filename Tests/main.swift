@@ -94,3 +94,12 @@ func verifyTouchLayout(_ size: CGSize) {
 verifyTouchLayout(CGSize(width: 667, height: 375)) // iPhone 6s landscape
 verifyTouchLayout(CGSize(width: 756, height: 369)) // iPhone 13 landscape, conservative safe area
 print("Kodeck landscape hit targets, multitouch, cancellation and full-radius thumb passed")
+
+precondition(StudioS3RTCSeed.loader(seconds: 1_700_000_000.9) ==
+             "loader,addr=0x20030008,data=0x415254436553f100,data-len=8,data-be=off")
+precondition(StudioS3RTCSeed.loader(seconds: 4_102_444_800) ==
+             "loader,addr=0x20030008,data=0x41525443f4865700,data-len=8,data-be=off")
+precondition(StudioS3RTCSeed.loader(seconds: 1_699_999_999) == nil)
+precondition(StudioS3RTCSeed.loader(seconds: 4_102_444_801) == nil)
+precondition(StudioS3RTCSeed.loader(seconds: .nan) == nil)
+print("Studio S3 UTC seed loader passed")
