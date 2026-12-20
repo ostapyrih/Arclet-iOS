@@ -208,6 +208,34 @@ jobs:
 
           '''
               p.write_text(s[:a] + trace + body + s[end:])
+          p = Path('../monitor/monitor.c')
+          s = p.read_text()
+          anchor = 'void monitor_init_globals(void)'
+          assert s.count(anchor) == 1, p
+          s = s.replace(anchor, 'extern void (*arclet_ios_boot_trace)(const char *);\n\n' + anchor)
+          for statement, before, after in [
+              ('qmp_dispatcher_co = qemu_coroutine_create(monitor_qmp_dispatcher_co, NULL);',
+               'Create monitor coroutine', 'Monitor coroutine created'),
+              ('aio_co_schedule(iohandler_get_aio_context(), qmp_dispatcher_co);',
+               'Schedule monitor coroutine', 'Monitor coroutine scheduled'),
+          ]:
+              expected = '    ' + statement
+              assert s.count(expected) == 1, statement
+              s = s.replace(expected,
+                  f'    if (arclet_ios_boot_trace) {{ arclet_ios_boot_trace("{before}"); }}\n'
+                  + expected + '\n'
+                  + f'    if (arclet_ios_boot_trace) {{ arclet_ios_boot_trace("{after}"); }}')
+          p.write_text(s)
+          p = Path('../util/coroutine-sigaltstack.c')
+          s = p.read_text()
+          old = '    pthread_kill(pthread_self(), SIGUSR2);'
+          assert s.count(old) == 1, p
+          new = '''    int send_rc = pthread_kill(pthread_self(), SIGUSR2);
+              if (send_rc != 0) {
+                  fprintf(stderr, "QEMU coroutine: could not signal worker (%d)\\n", send_rc);
+                  abort();
+              }'''
+          p.write_text(s.replace(old, new))
           Path('../system/arclet-ios-entry.c').write_text('''
           /* SPDX-License-Identifier: GPL-2.0-or-later */
           #include "qemu/osdep.h"

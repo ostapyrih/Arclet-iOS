@@ -434,6 +434,35 @@ private func receiveBootTrace(_ text: UnsafePointer<CChar>?) {
     ArcletBootLog.shared.write("QEMU: " + String(cString: text))
 }
 
+/// QEMU's Darwin coroutine backend delivers a signal to its own pthread.
+/// A GCD worker is not valid for that API; use one owned, detached pthread
+/// for both qemu_init and the guest main loop.
+private final class GuestThreadWork: @unchecked Sendable {
+    private let run: @Sendable () -> Void
+    init(_ run: @escaping @Sendable () -> Void) { self.run = run }
+
+    func start() -> Int32 {
+        var attr = pthread_attr_t()
+        var rc = pthread_attr_init(&attr)
+        guard rc == 0 else { return rc }
+        defer { pthread_attr_destroy(&attr) }
+        rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED)
+        guard rc == 0 else { return rc }
+        rc = pthread_attr_setstacksize(&attr, 2 * 1024 * 1024)
+        guard rc == 0 else { return rc }
+        var thread: pthread_t?
+        let context = Unmanaged.passRetained(self)
+        rc = pthread_create(&thread, &attr, { raw in
+            let work = Unmanaged<GuestThreadWork>.fromOpaque(raw).takeRetainedValue()
+            pthread_setname_np("arclet-qemu")
+            autoreleasepool { work.run() }
+            return nil
+        }, context.toOpaque())
+        if rc != 0 { context.release() }
+        return rc
+    }
+}
+
 @MainActor private final class EmbeddedKodeckEngine: KodeckEngine {
     static let shared = EmbeddedKodeckEngine()
     private let mailbox = FrameMailbox()
@@ -541,7 +570,6 @@ private func receiveBootTrace(_ text: UnsafePointer<CChar>?) {
         stage(.local)
         watchStartup(from: DispatchTime.now().uptimeNanoseconds)
         let box = mailbox
-        let queue = DispatchQueue(label: "io.arclet.guest", qos: .userInitiated)
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let arguments = try await Self.guestArguments { [weak self] phase in
@@ -549,10 +577,18 @@ private func receiveBootTrace(_ text: UnsafePointer<CChar>?) {
                 }
                 await MainActor.run {
                     self?.guestDispatchedAt = DispatchTime.now().uptimeNanoseconds
-                    ArcletBootLog.shared.write("Dispatching QEMU to emulator queue")
+                    ArcletBootLog.shared.write("Starting dedicated QEMU pthread")
                     self?.onStatus?("Starting the emulator thread")
                 }
-                queue.async { [weak self] in
+                let launch = GuestThreadWork { [weak self] in
+                    let signalStatus = pthread_kill(pthread_self(), 0)
+                    ArcletBootLog.shared.write("QEMU pthread signal check: \(signalStatus)")
+                    guard signalStatus == 0 else {
+                        DispatchQueue.main.async {
+                            self?.failed("The emulator thread does not support POSIX signals (\(signalStatus)).")
+                        }
+                        return
+                    }
                     let message: String
                     do {
                         let result = try Self.runGuest(arguments, mailbox: box)
@@ -564,6 +600,13 @@ private func receiveBootTrace(_ text: UnsafePointer<CChar>?) {
                         message = "Could not start Arclet: \(error.localizedDescription). Reopen to retry."
                     }
                     DispatchQueue.main.async { self?.failed(message) }
+                }
+                let errorCode = launch.start()
+                if errorCode != 0 {
+                    ArcletBootLog.shared.write("Could not start QEMU pthread (\(errorCode))")
+                    await MainActor.run {
+                        self?.failed("Could not start emulator thread (\(errorCode)). Reopen to retry.")
+                    }
                 }
             } catch {
                 let reason = error as NSError
