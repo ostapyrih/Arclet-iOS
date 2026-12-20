@@ -217,11 +217,13 @@ struct ConsoleView: View {
                         if !panel.reset() { resetUnavailable = true }
                     } label: { Label("Reset", systemImage: "arrow.clockwise") }
                     Toggle("Performance Overlay", isOn: $showPerformanceOverlay)
-                    Button {
-                        bootNetworkDiagnosticGuest.toggle()
-                        diagnosticRelaunch = true
-                    } label: {
-                        Label(bootNetworkDiagnosticGuest ? "Use Regular Guest on Next Launch" : "Use Network Diagnostic Guest on Next Launch", systemImage: "network")
+                    if Bundle.main.url(forResource: "studio-s3-diagnostic-factory", withExtension: "bin") != nil {
+                        Button {
+                            bootNetworkDiagnosticGuest.toggle()
+                            diagnosticRelaunch = true
+                        } label: {
+                            Label(bootNetworkDiagnosticGuest ? "Use Regular Guest on Next Launch" : "Use Network Diagnostic Guest on Next Launch", systemImage: "network")
+                        }
                     }
                 } label: {
                     HStack(spacing: 5) {
@@ -798,7 +800,8 @@ private final class ArcletNative: @unchecked Sendable {
 
     nonisolated private static func guestArguments(progress: @Sendable (BootPhase) -> Void) async throws -> [String] {
         let fm = FileManager.default
-        let diagnostic = UserDefaults.standard.bool(forKey: "bootNetworkDiagnosticGuest")
+        let diagnostic = UserDefaults.standard.bool(forKey: "bootNetworkDiagnosticGuest") &&
+            Bundle.main.url(forResource: "studio-s3-diagnostic-factory", withExtension: "bin") != nil
         ArcletBootLog.shared.write(diagnostic ? "Guest storage: network diagnostic (separate disk)" : "Guest storage: regular")
         // The pre-unified Kodeck alpha used a different target and update channel.
         // Leave its flash and saves intact; the Studio S3 guest owns a separate disk
@@ -810,7 +813,8 @@ private final class ArcletNative: @unchecked Sendable {
         let efuse = base.appendingPathComponent("efuse.bin")
         let flashBytes = 16 * 1024 * 1024
         if !fm.fileExists(atPath: flash.path) {
-            guard let seed = Bundle.main.url(forResource: "studio-s3-factory", withExtension: "bin") else {
+            let factory = diagnostic ? "studio-s3-diagnostic-factory" : "studio-s3-factory"
+            guard let seed = Bundle.main.url(forResource: factory, withExtension: "bin") else {
                 throw CocoaError(.fileNoSuchFile)
             }
             let length = try seed.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
