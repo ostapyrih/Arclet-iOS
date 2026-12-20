@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ostapyrih/Arclet
-          ref: c45b094aa35eecbe587908f0176a612b3d8ac684
+          ref: 3798af103c244b7028211f26188b7715b382ef3d # Arclet v0.2.6
           path: arclet-os
           persist-credentials: false
       - uses: actions/setup-python@v5
