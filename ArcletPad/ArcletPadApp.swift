@@ -448,6 +448,16 @@ private func receiveBootTrace(_ text: UnsafePointer<CChar>?) {
     ArcletBootLog.shared.write("QEMU: " + String(cString: text))
 }
 
+private func receiveBootError(_ text: UnsafePointer<CChar>?) {
+    guard let text else { return }
+    // Keep reports local and omit app-container paths. Do not collect guest output.
+    let clean = String(cString: text)
+        .replacingOccurrences(of: #"(/private)?/var/(mobile/Containers|containers|folders)/[^'"\r\n]+"#,
+                              with: "<app storage>", options: [.regularExpression, .caseInsensitive])
+        .replacingOccurrences(of: "\n", with: " ")
+    ArcletBootLog.shared.write("QEMU error: " + clean)
+}
+
 /// QEMU's Darwin coroutine backend delivers a signal to its own pthread.
 /// A GCD worker is not valid for that API; use one owned, detached pthread
 /// for both qemu_init and the guest main loop.
@@ -482,7 +492,7 @@ private final class GuestThreadWork: @unchecked Sendable {
 private final class ArcletNative: @unchecked Sendable {
     typealias Frame = @convention(c) (UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?) -> Void
     typealias Trace = @convention(c) (UnsafePointer<CChar>?) -> Void
-    typealias Run = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?, Frame?, Trace?, UnsafeMutableRawPointer?) -> Int32
+    typealias Run = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?, Frame?, Trace?, Trace?, UnsafeMutableRawPointer?) -> Int32
     typealias UART = @convention(c) (UnsafePointer<UInt8>?, Int) -> Int
     typealias Pause = @convention(c) (Int32) -> Void
     typealias Query = @convention(c) () -> Int32
@@ -712,7 +722,7 @@ private final class ArcletNative: @unchecked Sendable {
             argv.forEach { free($0) }
         }
         return argv.withUnsafeMutableBufferPointer {
-            native.run(argc, $0.baseAddress, receiveGuestFrame, receiveBootTrace, ctx.toOpaque())
+            native.run(argc, $0.baseAddress, receiveGuestFrame, receiveBootTrace, receiveBootError, ctx.toOpaque())
         }
     }
 

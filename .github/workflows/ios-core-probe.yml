@@ -236,6 +236,76 @@ jobs:
                   abort();
               }'''
           p.write_text(s.replace(old, new))
+          # Add checkpoints after the last callback reached on physical iOS.
+          p = Path('../hw/xtensa/esp32s3.c')
+          s = p.read_text()
+          anchor = 'static void esp32s3_soc_realize(DeviceState *dev, Error **errp)'
+          assert s.count(anchor) == 1, p
+          trace = '''extern void (*arclet_ios_boot_trace)(const char *);
+          static void arclet_ios_trace_board(const char *step)
+          {
+              if (arclet_ios_boot_trace) {
+                  arclet_ios_boot_trace(step);
+              }
+          }
+
+          '''
+          s = s.replace(anchor, trace + anchor)
+          for statement, before, after in [
+              ('object_initialize_child(OBJECT(ms), "soc", &ms->esp32s3, TYPE_ESP32S3_SOC);',
+               'Create ESP32-S3 system-on-chip', 'ESP32-S3 system-on-chip created'),
+              ('qdev_realize(DEVICE(ss), NULL, &error_fatal);',
+               'Realize ESP32-S3 system-on-chip', 'ESP32-S3 system-on-chip ready'),
+              ('qdev_realize(DEVICE(&s->cpu[i]), NULL, &error_fatal);',
+               'Realize Xtensa CPU', 'Xtensa CPU ready'),
+              ('esp32s3_init_openeth(ss);', 'Realize OpenETH adapter', 'OpenETH setup complete'),
+              ('sysbus_realize(SYS_BUS_DEVICE(&ss->spi1), &error_fatal);',
+               'Realize SPI1', 'SPI1 ready'),
+              ('esp32s3_init_spi_flash(ss, blk);', 'Attach SPI flash image', 'SPI flash attached'),
+              ('esp32s3_machine_init_psram(ss, (uint32_t) (machine->ram_size / MiB));',
+               'Attach PSRAM', 'PSRAM attached'),
+              ('sysbus_realize(SYS_BUS_DEVICE(&ss->cache), &error_fatal);',
+               'Realize memory cache controller', 'Memory cache controller ready'),
+              ('sysbus_realize(SYS_BUS_DEVICE(&ss->efuse), &error_fatal);',
+               'Attach eFuse image', 'eFuse setup complete'),
+              ('sysbus_realize(SYS_BUS_DEVICE(&ss->systimer), &error_fatal);',
+               'Realize system timer', 'System timer ready'),
+              ('sysbus_realize(SYS_BUS_DEVICE(&ss->rgb), &error_fatal);',
+               'Realize display controller', 'Display controller ready'),
+              ('cpu_reset(CPU(&ss->cpu[0]));', 'Reset first Xtensa CPU', 'First Xtensa CPU reset'),
+              ('char *rom_binary = qemu_find_file(QEMU_FILE_TYPE_BIOS, "esp32s3_rev0_rom.bin");',
+               'Resolve ESP32-S3 ROM image', 'ROM lookup returned'),
+              ('int size = load_image_targphys_as(rom_binary, esp32s3_memmap[ESP32S3_MEMREGION_IROM].base, esp32s3_memmap[ESP32S3_MEMREGION_IROM].size, CPU(&ss->cpu[0])->as);',
+               'Load ROM into first Xtensa CPU', 'First CPU ROM load returned'),
+              ('size = load_image_targphys_as(rom_binary, esp32s3_memmap[ESP32S3_MEMREGION_IROM].base, esp32s3_memmap[ESP32S3_MEMREGION_IROM].size, CPU(&ss->cpu[1])->as);',
+               'Load ROM into second Xtensa CPU', 'Second CPU ROM load returned'),
+          ]:
+              regex = r'^([ \t]+)' + re.escape(statement) + r'(?=\n)'
+              s, count = re.subn(regex,
+                    lambda m: m[1] + f'arclet_ios_trace_board("{before}");\n'
+                         + m[0] + '\n' + m[1] + f'arclet_ios_trace_board("{after}");',
+                    s, flags=re.MULTILINE)
+              assert count == 1, statement
+          p.write_text(s)
+          p = Path('../util/error-report.c')
+          s = p.read_text()
+          old = 'static void vreport(report_type type, const char *fmt, va_list ap)\n{\n    gchar *timestr;'
+          assert s.count(old) == 1, p
+          new = '''void (*arclet_ios_boot_error_trace)(const char *);
+          static void vreport(report_type type, const char *fmt, va_list ap)
+          {
+              gchar *timestr;
+              void (*trace)(const char *) = qatomic_read(&arclet_ios_boot_error_trace);
+              if (trace && type == REPORT_TYPE_ERROR) {
+                  va_list copy;
+                  char summary[512];
+                  va_copy(copy, ap);
+                  vsnprintf(summary, sizeof(summary), fmt, copy);
+                  va_end(copy);
+                  trace(summary);
+              }'''
+          s = s.replace('#include "qemu/osdep.h"', '#include "qemu/osdep.h"\n#include "qemu/atomic.h"', 1)
+          p.write_text(s.replace(old, new))
           Path('../system/arclet-ios-entry.c').write_text('''
           /* SPDX-License-Identifier: GPL-2.0-or-later */
           #include "qemu/osdep.h"
@@ -253,6 +323,7 @@ jobs:
           typedef void (*ArcletFrameFn)(const uint8_t *, size_t, void *);
           typedef void (*ArcletBootTraceFn)(const char *);
           extern ArcletBootTraceFn arclet_ios_boot_trace;
+          extern ArcletBootTraceFn arclet_ios_boot_error_trace;
           static ArcletFrameFn on_frame;
           static void *callback_context;
           static QEMUTimer *poll_timer;
@@ -273,7 +344,7 @@ jobs:
           __attribute__((visibility("default")))
           int arclet_qemu_boot_stage(void);
           __attribute__((visibility("default")))
-          int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, ArcletBootTraceFn trace, void *ctx);
+          int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, ArcletBootTraceFn trace, ArcletBootTraceFn error_trace, void *ctx);
 
           int arclet_qemu_boot_stage(void)
           {
@@ -373,7 +444,7 @@ jobs:
           }
           int (*qemu_main)(void) = qemu_default_main;
 
-          int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, ArcletBootTraceFn trace, void *ctx)
+          int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, ArcletBootTraceFn trace, ArcletBootTraceFn error_trace, void *ctx)
           {
               if (!g_atomic_int_compare_and_exchange(&launched, 0, 1)) {
                   return 2;
@@ -383,7 +454,9 @@ jobs:
               g_atomic_int_set(&boot_stage, 1);
               arclet_ios_boot_trace = trace;
               if (trace) { trace("Enter qemu_init"); }
+              qatomic_set(&arclet_ios_boot_error_trace, error_trace);
               qemu_init(argc, argv);
+              qatomic_set(&arclet_ios_boot_error_trace, NULL);
               if (trace) { trace("qemu_init returned; arming frame timer"); }
               g_atomic_int_set(&boot_stage, 2);
               poll_timer = timer_new_ms(QEMU_CLOCK_REALTIME, poll_guest, NULL);
