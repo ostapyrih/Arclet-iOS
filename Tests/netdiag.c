@@ -21,17 +21,18 @@ int main(void)
     feed(&state, "[net] SSID=private pass=secret\n");
     feed(&state, "[netdiag] service=secrets stage=open_start elapsed_ms=1 status=0\n");
     feed(&state, "[netdiag] service=time stage=store_start elapsed_ms=1 status=0\n");
-    feed(&state, "[netdiag] service=time stage=host_seed elapsed_ms=1 status=0 token=private\n");
-    feed(&state, "[netdiag] service=time stage=host_seed elapsed_ms=3600001 status=0\n");
+    feed(&state, "[netdiag] service=time stage=sntp_ready elapsed_ms=1 status=0 token=private\n");
+    feed(&state, "[netdiag] service=time stage=sntp_ready elapsed_ms=3600001 status=0\n");
     feed(&state, "[netdiag] service=api stage=tls_error elapsed_ms=1 status=-2147483649\n");
     feed(&state, "[netdiag] service=api stage=tls_error elapsed_ms=1 status=2147483648\n");
-    feed(&state, "private[netdiag] service=time stage=host_seed elapsed_ms=1 status=0\n");
+    feed(&state, "private[netdiag] service=time stage=sntp_ready elapsed_ms=1 status=0\n");
     for (int i = 0; i < 160; ++i) {
         feed(&state, "x");
     }
-    feed(&state, "[netdiag] service=time stage=host_seed elapsed_ms=1 status=0\n");
-    const char binary[] = "[netdiag] service=time stage=host_seed elapsed_ms=1 status=0\0secrets\n";
+    feed(&state, "[netdiag] service=time stage=sntp_ready elapsed_ms=1 status=0\n");
+    const char binary[] = "[netdiag] service=time stage=sntp_ready elapsed_ms=1 status=0\0secrets\n";
     arclet_netdiag_feed(&state, (const uint8_t *)binary, sizeof(binary) - 1, capture);
+    feed(&state, "[netdiag] service=time stage=host_seed elapsed_ms=1 status=0\n");
     assert(count == 0);
     feed(&state, "[netd");
     feed(&state, "iag] service=api stage=tls_error elapsed_ms=0012 status=-2147483648\r");
