@@ -30,7 +30,7 @@ typedef struct {
 static const ArcletNetDiagPair arclet_netdiag_pairs[] = {
     { "boot", "network_ready" }, { "boot", "link_start" },
     { "boot", "link_ready" }, { "boot", "link_failed" },
-    { "time", "host_seed" }, { "time", "sntp_start" }, { "time", "sntp_wait" },
+    { "time", "sntp_start" }, { "time", "sntp_wait" },
     { "time", "sntp_ready" }, { "time", "sntp_timeout" },
     { "worker", "store_start" }, { "worker", "store_end" },
     { "worker", "update_start" }, { "worker", "update_end" },
