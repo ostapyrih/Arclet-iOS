@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 /// Studio's full-system UART mapping for Arclet OS studio-kodeck-v05.
 enum KodeckKey: UInt8, CaseIterable {

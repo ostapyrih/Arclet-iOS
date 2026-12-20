@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 precondition(KodeckKey.home.rawValue == 0x71)
 precondition(KodeckKey.a.rawValue == 0x41)
