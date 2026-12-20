@@ -64,3 +64,13 @@ final class KodeckFrameMailbox: @unchecked Sendable {
         return KodeckFrameSample(changedFrame: changed, guestCommits: commits)
     }
 }
+
+enum KodeckHostCPU {
+    /// Share of one host core, for the entire app process. Parallel work can
+    /// exceed 100%. This is neither guest utilization nor emulation speed.
+    static func percent(start: Double?, end: Double?, wallSeconds: Double) -> Double? {
+        guard let start, let end, wallSeconds.isFinite, wallSeconds > 0 else { return nil }
+        let usage = (end - start) / wallSeconds * 100
+        return usage.isFinite && usage >= 0 ? usage : nil
+    }
+}

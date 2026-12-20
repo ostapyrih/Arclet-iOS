@@ -3,9 +3,9 @@ import SwiftUI
 import UIKit
 import CoreGraphics
 import QuartzCore
+import Darwin
 #if ARCLET_EMBEDDED_QEMU
 import CryptoKit
-import Darwin
 #endif
 
 /// The engine supplies guest UART bytes and RGB565 frames in its own process.
@@ -34,14 +34,37 @@ import Darwin
     }
 }
 
+struct KodeckPacingRates: Equatable {
+    var guestCommits = 0.0
+    var newImages = 0.0
+    var displayTicks = 0.0
+    var hostCPU: Double?
+
+    var hostCPUText: String {
+        hostCPU.map { String(format: "%.0f%%", $0) } ?? "n/a"
+    }
+}
+
+private func appCPUSeconds() -> Double? {
+    var usage = rusage()
+    guard getrusage(RUSAGE_SELF, &usage) == 0 else { return nil }
+    func seconds(_ time: timeval) -> Double {
+        Double(time.tv_sec) + Double(time.tv_usec) / 1_000_000
+    }
+    return seconds(usage.ru_utime) + seconds(usage.ru_stime)
+}
+
 @MainActor final class KodeckPanel: ObservableObject {
     @Published private(set) var image: CGImage?
     @Published private(set) var held: Set<KodeckKey> = []
     @Published private(set) var thumb: CGPoint = .zero
     @Published private(set) var status = "Emulator core not linked"
-    @Published private(set) var displayUpdatesPerSecond = 0.0
+    @Published private(set) var pacing = KodeckPacingRates()
     private var displayLink: CADisplayLink?
     private var displaySamples = 0
+    private var displayTicks = 0
+    private var guestCommitBaseline: UInt64?
+    private var hostCPUBaseline: Double?
     private var displaySampleStart = DispatchTime.now().uptimeNanoseconds
     private var input = KodeckInput()
     private var engine: KodeckEngine?
@@ -78,14 +101,27 @@ import Darwin
     }
 
     func refreshDisplay() {
-        if let frame = engine?.takeFrame().changedFrame { draw(frame) }
+        guard let sample = engine?.takeFrame() else { return }
+        displayTicks += 1
+        if let frame = sample.changedFrame { draw(frame) }
         let t = DispatchTime.now().uptimeNanoseconds
+        if guestCommitBaseline == nil { guestCommitBaseline = sample.guestCommits }
         let elapsed = t - displaySampleStart
         if elapsed >= 1_000_000_000 {
-            let rate = Double(displaySamples) * 1_000_000_000 / Double(elapsed)
-            if displayUpdatesPerSecond != rate { displayUpdatesPerSecond = rate }
+            let frequency = 1_000_000_000 / Double(elapsed)
+            let guest = sample.guestCommits &- (guestCommitBaseline ?? sample.guestCommits)
+            let cpu = appCPUSeconds()
+            let rate = KodeckPacingRates(guestCommits: Double(guest) * frequency,
+                                         newImages: Double(displaySamples) * frequency,
+                                         displayTicks: Double(displayTicks) * frequency,
+                                         hostCPU: KodeckHostCPU.percent(start: hostCPUBaseline, end: cpu,
+                                                                       wallSeconds: Double(elapsed) / 1_000_000_000))
+            hostCPUBaseline = cpu
+            if pacing != rate { pacing = rate }
             displaySampleStart = t
+            guestCommitBaseline = sample.guestCommits
             displaySamples = 0
+            displayTicks = 0
         }
     }
 
@@ -99,7 +135,10 @@ import Darwin
             guard displayLink == nil, engine != nil else { return }
             displaySampleStart = DispatchTime.now().uptimeNanoseconds
             displaySamples = 0
-            displayUpdatesPerSecond = 0
+            displayTicks = 0
+            guestCommitBaseline = nil
+            hostCPUBaseline = appCPUSeconds()
+            pacing = KodeckPacingRates()
             let target = KodeckDisplayLinkTarget(self)
             let link = CADisplayLink(target: target, selector: #selector(KodeckDisplayLinkTarget.tick(_:)))
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
@@ -383,7 +422,9 @@ struct ConsoleView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8)).accessibilityLabel("Kodeck display")
         .overlay(alignment: .topLeading) {
             if showPerformanceOverlay {
-                Text(String(format: "Display updates/s: %.1f", panel.displayUpdatesPerSecond))
+                Text(String(format: "Guest commits/s: %.1f\nNew images/s: %.1f\nDisplay callbacks/s: %.1f",
+                            panel.pacing.guestCommits, panel.pacing.newImages, panel.pacing.displayTicks)
+                     + "\nApp CPU: \(panel.pacing.hostCPUText) (1 core = 100%)")
                     .font(.system(.caption2, design: .monospaced))
                     .padding(5)
                     .background(Color.black.opacity(0.75))

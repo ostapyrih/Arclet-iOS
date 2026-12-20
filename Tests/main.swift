@@ -58,7 +58,11 @@ precondition(repeatedCommit.changedFrame == nil && repeatedCommit.guestCommits =
 liveRGB = [UInt8](repeating: 0, count: KodeckVideo.byteCount)
 guestCommit()
 precondition(frameMailbox.take().changedFrame?.allSatisfy { $0 == 0 } == true)
-print("Kodeck exact completed-frame snapshots, repeats, and RGB565 passed")
+precondition(KodeckHostCPU.percent(start: 2, end: 5, wallSeconds: 2) == 150)
+precondition(KodeckHostCPU.percent(start: nil, end: 5, wallSeconds: 2) == nil)
+precondition(KodeckHostCPU.percent(start: 5, end: 2, wallSeconds: 2) == nil)
+precondition(KodeckHostCPU.percent(start: 2, end: 5, wallSeconds: 0) == nil)
+print("Kodeck exact completed-frame snapshots, repeats, RGB565, and host CPU accounting passed")
 
 func shifted(_ center: CGPoint, x: CGFloat = 0, y: CGFloat = 0) -> CGPoint {
     CGPoint(x: center.x + x, y: center.y + y)
