@@ -812,7 +812,7 @@ private final class ArcletNative: @unchecked Sendable {
         }
         let rom = try await preparedROM(in: base, progress: progress)
         func escaped(_ url: URL) -> String { url.path.replacingOccurrences(of: ",", with: ",,") }
-        return ["arclet-qemu", "-L", rom.deletingLastPathComponent().path,
+        var args = ["arclet-qemu", "-L", rom.deletingLastPathComponent().path,
                 "-M", "esp32s3", "-m", "8M",
                 "-global", "ssi_psram.is_octal=true",
                 "-nic", "user,model=open_eth", "-display", "none", "-monitor", "none",
@@ -821,7 +821,11 @@ private final class ArcletNative: @unchecked Sendable {
                 "-drive", "file=\(escaped(efuse)),if=none,format=raw,id=efuse",
                 "-global", "driver=nvram.esp32s3.efuse,property=drive,value=efuse",
                 "-global", "driver=timer.esp32s3.timg,property=wdt_disable,value=true",
-                "-device", "loader,addr=0x20030000,data=0x41430050,data-len=4", "-no-reboot"]
+                "-device", "loader,addr=0x20030000,data=0x41430050,data-len=4"]
+        if let utc = StudioS3RTCSeed.loader(seconds: Date().timeIntervalSince1970) {
+            args += ["-device", utc]
+        }
+        return args + ["-no-reboot"]
     }
 }
 #endif
