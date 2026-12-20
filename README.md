@@ -50,3 +50,7 @@ The boot check is offline and proves guest UART readiness and profile selection,
 - Respect the existing Arclet package verification and ordinary iOS signing. Keep private builds and keys out of Git; check third-party license obligations before any distribution.
 
 References: [Arclet Studio](https://github.com/ostapyrih/Arclet-Studio), [Espressif's ESP32-S3 QEMU documentation](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-guides/tools/qemu.html), [Kodeck](https://kodeck.tech/index.html).
+
+## Licensing
+
+The original Arclet-iOS host source owned by Ostap Pyrih is available under the [MIT License](LICENSE). This does not relicense third-party code or grant an MIT license for the combined binary. QEMU, bundled libraries, guest firmware, and any third-party material retain their applicable terms. Distribution of a binary must satisfy all applicable licenses and include required notices and corresponding source.
