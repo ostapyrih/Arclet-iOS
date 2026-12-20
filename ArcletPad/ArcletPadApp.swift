@@ -118,12 +118,18 @@ private final class ArcletBootLog: @unchecked Sendable {
     private let limit: UInt64 = 65_536
     private var current: URL?
     private var origin: UInt64 = 0
+    private var lastWrittenElapsed: UInt64?
+    private var fileLimitDropped: UInt64 = 0
+
+    private func elapsed() -> UInt64 { (DispatchTime.now().uptimeNanoseconds - origin) / 1_000_000 }
 
     func begin() {
         lock.lock()
         defer { lock.unlock() }
         current = nil
         origin = DispatchTime.now().uptimeNanoseconds
+        lastWrittenElapsed = nil
+        fileLimitDropped = 0
         do {
             let fm = FileManager.default
             let folder = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -145,10 +151,14 @@ private final class ArcletBootLog: @unchecked Sendable {
         guard let current, let handle = try? FileHandle(forWritingTo: current) else { return }
         defer { try? handle.close() }
         do {
-            let ms = (DispatchTime.now().uptimeNanoseconds - origin) / 1_000_000
+            let ms = elapsed()
             let line = Data("+\(ms)ms  \(message.prefix(256))\n".utf8)
-            guard try handle.seekToEnd() + UInt64(line.count) <= limit else { return }
+            guard try handle.seekToEnd() + UInt64(line.count) <= limit else {
+                if fileLimitDropped < UInt64.max { fileLimitDropped += 1 }
+                return
+            }
             try handle.write(contentsOf: line)
+            lastWrittenElapsed = ms
             try handle.synchronize()
         } catch { /* Diagnostics cannot stop the emulator. */ }
     }
@@ -163,6 +173,11 @@ private final class ArcletBootLog: @unchecked Sendable {
         let destination = FileManager.default.temporaryDirectory.appendingPathComponent("Arclet-Boot-Share.txt")
         let previous = current.deletingLastPathComponent().appendingPathComponent("Arclet-Boot-Previous.txt")
         var data = try Data(contentsOf: current)
+        if origin != 0 {
+            let last = lastWrittenElapsed.map { String($0) } ?? "none"
+            let info = "\n--- Export: host elapsed \(elapsed()) ms, last row elapsed \(last) ms, file-limit drops \(fileLimitDropped) ---\n"
+            data.append(Data(info.utf8))
+        }
         if let prior = try? Data(contentsOf: previous), !prior.isEmpty, prior.count <= Int(limit) {
             data.append(Data("\n--- Previous launch ---\n".utf8))
             data.append(prior)

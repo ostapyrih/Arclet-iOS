@@ -1,11 +1,16 @@
 #include <assert.h>
 #include "arclet-netdiag.h"
 
-static unsigned count;
+static unsigned count, summaries;
 static char last[128];
 
 static void capture(const char *line)
 {
+    if (strncmp(line, "[netdiag]", 9) != 0) {
+        assert(strncmp(line, "Guest network marker budget: ", 29) == 0);
+        ++summaries;
+        return;
+    }
     ++count;
     snprintf(last, sizeof(last), "%s", line);
 }
@@ -45,9 +50,25 @@ int main(void)
     assert(strcmp(last, "[netdiag] service=system_store stage=verify_end elapsed_ms=120 status=1") == 0);
     feed(&state, "[netdiag] service=system_store stage=verify_end elapsed_ms=120 status=1 path=/private\n");
     assert(count == 2);
+    feed(&state, "[netdiag] service=system_store stage=blocked elapsed_ms=1 status=0\n");
+    feed(&state, "[netdiag] service=system_store stage=blocked elapsed_ms=1 status=11\n");
+    feed(&state, "[netdiag] service=system_store stage=blocked elapsed_ms=1 status=-1\n");
+    assert(count == 2);
+    feed(&state, "[netdiag] service=system_store stage=accepted elapsed_ms=1 status=0\n");
+    feed(&state, "[netdiag] service=system_store stage=dequeued elapsed_ms=1 status=0\n");
+    feed(&state, "[netdiag] service=system_store stage=worker_wait elapsed_ms=1 status=0\n");
+    feed(&state, "[netdiag] service=system_store stage=blocked elapsed_ms=1 status=10\n");
+    assert(count == 6);
+    for (int i = 0; i < 10; ++i) {
+        feed(&state, "[netdiag] service=system_store stage=heartbeat elapsed_ms=1 status=0\n");
+        feed(&state, "[netdiag] service=system_store stage=ui_heartbeat elapsed_ms=1 status=0\n");
+    }
+    assert(count == 18 && state.heartbeats == 12 && state.suppressed == 8 && summaries == 4);
+    feed(&state, "[netdiag] service=system_store stage=blocked elapsed_ms=1 status=1\n");
+    assert(count == 19);
     for (int i = 0; i < 80; ++i) {
         feed(&state, "[netdiag] service=worker stage=store_start elapsed_ms=1 status=0\n");
     }
-    assert(count == 64);
+    assert(count == 64 && state.suppressed == 43);
     return 0;
 }

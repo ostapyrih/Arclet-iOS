@@ -13,7 +13,7 @@ typedef void (*ArcletNetDiagEmit)(const char *);
 typedef struct {
     char line[128];
     size_t count;
-    unsigned emitted;
+    unsigned emitted, heartbeats, suppressed;
     bool discard;
 } ArcletNetDiag;
 
@@ -42,6 +42,12 @@ static const ArcletNetDiagPair arclet_netdiag_pairs[] = {
     { "system_store", "worker_end" }, { "system_store", "download_start" },
     { "system_store", "download_end" }, { "system_store", "verify_start" },
     { "system_store", "verify_end" },
+    { "system_store", "accepted" },
+    { "system_store", "dequeued" },
+    { "system_store", "worker_wait" },
+    { "system_store", "heartbeat" },
+    { "system_store", "ui_heartbeat" },
+    { "system_store", "blocked" },
 };
 #undef ARCLET_HTTP_STAGES
 
@@ -91,6 +97,22 @@ static void arclet_netdiag_line(ArcletNetDiag *diag, ArcletNetDiagEmit emit)
             return;
         }
         int64_t status = negative ? -(int64_t)magnitude : magnitude;
+        bool store = strcmp(pair->service, "system_store") == 0;
+        if (store && strcmp(pair->stage, "blocked") == 0 && (status < 1 || status > 10)) {
+            return;
+        }
+        bool heartbeat = store && (strcmp(pair->stage, "heartbeat") == 0 || strcmp(pair->stage, "ui_heartbeat") == 0);
+        if (diag->emitted >= 64 || (heartbeat && diag->heartbeats >= 12)) {
+            if (diag->suppressed < 1024) {
+                unsigned n = ++diag->suppressed;
+                if ((n & (n - 1)) == 0) {
+                    snprintf(output, sizeof(output), "Guest network marker budget: at least %u allowlisted markers suppressed", n);
+                    emit(output);
+                }
+            }
+            return;
+        }
+        diag->heartbeats += heartbeat;
         snprintf(output, sizeof(output), "%s%u status=%lld", prefix_for_pair, (unsigned)elapsed, (long long)status);
         ++diag->emitted;
         emit(output);  /* Only constants and parsed bounded numbers, never UART text. */
@@ -100,7 +122,7 @@ static void arclet_netdiag_line(ArcletNetDiag *diag, ArcletNetDiagEmit emit)
 
 static void arclet_netdiag_feed(ArcletNetDiag *diag, const uint8_t *bytes, size_t count, ArcletNetDiagEmit emit)
 {
-    for (size_t i = 0; i < count && diag->emitted < 64; ++i) {
+    for (size_t i = 0; i < count; ++i) {
         uint8_t c = bytes[i];
         if (c == '\n') {
             if (!diag->discard) {
