@@ -40,6 +40,11 @@ int main(void)
     feed(&state, "\n");
     assert(count == 1);
     assert(strcmp(last, "[netdiag] service=api stage=tls_error elapsed_ms=12 status=-2147483648") == 0);
+    feed(&state, "[netdiag] service=system_store stage=verify_end elapsed_ms=120 status=1\n");
+    assert(count == 2);
+    assert(strcmp(last, "[netdiag] service=system_store stage=verify_end elapsed_ms=120 status=1") == 0);
+    feed(&state, "[netdiag] service=system_store stage=verify_end elapsed_ms=120 status=1 path=/private\n");
+    assert(count == 2);
     for (int i = 0; i < 80; ++i) {
         feed(&state, "[netdiag] service=worker stage=store_start elapsed_ms=1 status=0\n");
     }
