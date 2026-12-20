@@ -3,12 +3,14 @@ name: iOS ARM64 emulator-core compile probe
 on:
   workflow_dispatch:
   push:
-    branches: [main, ios-studio-s3-guest]
+    branches: [main, ios-alpha11-netdiag]
     paths:
       - '.github/workflows/ios-core-probe.yml'
       - 'ArcletPad/**'
       - 'ArcletPad.xcodeproj/**'
       - 'tools/*studio-factory.py'
+      - 'tools/arclet-netdiag.h'
+      - 'Tests/**'
 
 permissions:
   contents: read
@@ -22,6 +24,8 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 tools/test-studio-factory.py
+      - name: Test guest diagnostic allowlist and stream limits
+        run: cc -std=c11 -Wall -Wextra -Werror -I tools Tests/netdiag.c -o "$RUNNER_TEMP/netdiag" && "$RUNNER_TEMP/netdiag"
   cross-compile:
     needs: factory-contract
     runs-on: macos-15
@@ -145,7 +149,27 @@ jobs:
           # iPhoneOS compiler probes. Keep native build tools separate.
           python3 -c 'from pathlib import Path; p=Path("../configure"); s=p.read_text(); k="  echo \"[properties]\" >> $cross"; assert s.count(k)==1; p.write_text(s.replace(k,k+"\n  echo \"needs_exe_wrapper = true\" >> $cross"))'
           # TCI stores bytecode in data pages, never executable host instructions.
+          cp "$GITHUB_WORKSPACE/arclet-ios-source/tools/arclet-netdiag.h" ../system/
           python3 - <<'PY'
+          from pathlib import Path
+          p = Path('../chardev/char-null.c')
+          s = p.read_text()
+          anchor = 'static void char_null_class_init(ObjectClass *oc, void *data)'
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, '''void arclet_ios_uart_diagnostic(const uint8_t *, size_t);
+
+          static int arclet_null_write(Chardev *chr, const uint8_t *buf, int len)
+          {
+              if (len > 0 && !g_strcmp0(chr->label, "arclet_input")) {
+                  arclet_ios_uart_diagnostic(buf, len);
+              }
+              return len;
+          }
+
+          ''' + anchor)
+          anchor = '    cc->open = null_chr_open;'
+          assert s.count(anchor) == 1
+          p.write_text(s.replace(anchor, anchor + '\n    cc->chr_write = arclet_null_write;'))
           from pathlib import Path
           for fn, old in [
               ('../include/qemu/osdep.h', '#ifdef __APPLE__\nstatic inline void qemu_thread_jit_execute'),
@@ -380,6 +404,7 @@ jobs:
           #include "qemu/timer.h"
           #include "sysemu/sysemu.h"
           #include "sysemu/runstate.h"
+          #include "arclet-netdiag.h"
 
           #define KODECK_FRAME_BYTES (320 * 240 * 2)
           #define KODECK_FRAME_ADDRESS 0x20000000
@@ -389,6 +414,16 @@ jobs:
           typedef void (*ArcletBootTraceFn)(const char *);
           extern ArcletBootTraceFn arclet_ios_boot_trace;
           extern ArcletBootTraceFn arclet_ios_boot_error_trace;
+          void arclet_ios_uart_diagnostic(const uint8_t *, size_t);
+
+          void arclet_ios_uart_diagnostic(const uint8_t *data, size_t count)
+          {
+              /* This chardev writes under the QEMU per-device write lock. */
+              static ArcletNetDiag state;
+              if (arclet_ios_boot_trace) {
+                  arclet_netdiag_feed(&state, data, count, arclet_ios_boot_trace);
+              }
+          }
           static ArcletFrameFn on_frame;
           static void *callback_context;
           static QEMUTimer *poll_timer;
