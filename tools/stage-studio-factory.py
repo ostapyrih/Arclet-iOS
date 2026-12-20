@@ -8,6 +8,7 @@ import struct
 import subprocess
 import tempfile
 import urllib.request
+import zipfile
 from pathlib import Path
 
 RELEASES = "https://github.com/ostapyrih/Arclet/releases/download/"
@@ -84,12 +85,61 @@ def verified_factory(fetch, openssl, root=ROOT):
     return version, image
 
 
+def verified_local_factory(read, openssl, expected_manifest_sha256, root=ROOT):
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", expected_manifest_sha256 or ""):
+        raise ValueError("An exact SHA-256 for the diagnostic package manifest is required")
+    manifest = read("firmware.json", MAX_MANIFEST)
+    if hashlib.sha256(manifest).hexdigest() != expected_manifest_sha256.lower():
+        raise ValueError("Diagnostic manifest SHA-256 does not match the selected candidate")
+    signature = read("firmware.json.sig", 200)
+    version, _, size, digest = factory_descriptor(manifest, signature, openssl, root)
+    image = read("factory-studio-s3.bin", size)
+    if len(image) != size or hashlib.sha512(image).hexdigest() != digest:
+        raise ValueError("Studio S3 factory failed signed length or SHA-512 check")
+    return version, image
+
+
+def directory_reader(directory):
+    def read(name, maximum):
+        with (directory / name).open("rb") as stream:
+            data = stream.read(maximum + 1)
+        if not 0 < len(data) <= maximum:
+            raise ValueError(f"Incorrect diagnostic file size: {name}")
+        return data
+    return read
+
+
+def archive_reader(bundle):
+    def read(name, maximum):
+        entries = [item for item in bundle.infolist() if item.filename == name]
+        if len(entries) != 1 or not 0 < entries[0].file_size <= maximum:
+            raise ValueError(f"Missing, duplicate or oversized diagnostic archive file: {name}")
+        with bundle.open(entries[0]) as stream:
+            data = stream.read(maximum + 1)
+        if not 0 < len(data) <= maximum:
+            raise ValueError(f"Incorrect diagnostic archive file size: {name}")
+        return data
+    return read
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--openssl", default="openssl")
     parser.add_argument("--output", required=True, type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--directory", type=Path)
+    source.add_argument("--archive", type=Path)
+    parser.add_argument("--manifest-sha256")
     args = parser.parse_args()
-    version, image = verified_factory(get, args.openssl)
+    if args.directory:
+        version, image = verified_local_factory(directory_reader(args.directory), args.openssl, args.manifest_sha256)
+    elif args.archive:
+        with zipfile.ZipFile(args.archive) as bundle:
+            version, image = verified_local_factory(archive_reader(bundle), args.openssl, args.manifest_sha256)
+    elif args.manifest_sha256:
+        parser.error("--manifest-sha256 is only valid for a local diagnostic package")
+    else:
+        version, image = verified_factory(get, args.openssl)
     args.output.write_bytes(image)
     print(f"Verified Studio S3 factory v{version} ({len(image)} bytes)")
 
