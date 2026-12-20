@@ -23,3 +23,44 @@ enum KodeckVideo {
         return rgba
     }
 }
+
+struct KodeckFrameSample {
+    let changedFrame: Data?
+    let guestCommits: UInt64
+}
+
+/// One owned snapshot, newest wins. The native caller is inside the guest RGB
+/// commit, so its pointer is valid only until offer() returns. Never read or
+/// retain a pointer into guest VRAM on the display thread.
+final class KodeckFrameMailbox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latest: Data?
+    private var lastTaken: Data?
+    private var commits: UInt64 = 0
+
+    var hasVisibleFrame: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return latest != nil
+    }
+
+    func offer(_ bytes: UnsafePointer<UInt8>, count: Int) {
+        guard count == KodeckVideo.byteCount else { return }
+        let snapshot = Data(bytes: bytes, count: count)
+        lock.lock()
+        defer { lock.unlock() }
+        commits &+= 1
+        // Ignore initial blank frames, but present a deliberate black frame
+        // after the first visible frame. All valid commits still count as FPS.
+        guard latest != nil || snapshot.contains(where: { $0 != 0 }) else { return }
+        latest = snapshot
+    }
+
+    func take() -> KodeckFrameSample {
+        lock.lock()
+        defer { lock.unlock() }
+        let changed = latest == lastTaken ? nil : latest
+        if changed != nil { lastTaken = latest }
+        return KodeckFrameSample(changedFrame: changed, guestCommits: commits)
+    }
+}

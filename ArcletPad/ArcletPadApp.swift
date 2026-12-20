@@ -2,6 +2,7 @@ import Combine
 import SwiftUI
 import UIKit
 import CoreGraphics
+import QuartzCore
 #if ARCLET_EMBEDDED_QEMU
 import CryptoKit
 import Darwin
@@ -10,14 +11,27 @@ import Darwin
 /// The engine supplies guest UART bytes and RGB565 frames in its own process.
 /// The iOS app must embed the interpreter before this view can boot a guest.
 @MainActor protocol KodeckEngine: AnyObject {
-    var onFrame: ((Data) -> Void)? { get set }
     var onFailure: ((String) -> Void)? { get set }
     var onStatus: ((String) -> Void)? { get set }
     func writeUART(_ bytes: [UInt8])
     func pause()
     func resume()
     func reset() -> Bool
-    func takeFrame() -> Data?
+    func takeFrame() -> KodeckFrameSample
+}
+
+@MainActor private final class KodeckDisplayLinkTarget: NSObject {
+    weak var panel: KodeckPanel?
+
+    init(_ panel: KodeckPanel) {
+        self.panel = panel
+        super.init()
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        guard let panel else { link.invalidate(); return }
+        panel.refreshDisplay()
+    }
 }
 
 @MainActor final class KodeckPanel: ObservableObject {
@@ -26,6 +40,7 @@ import Darwin
     @Published private(set) var thumb: CGPoint = .zero
     @Published private(set) var status = "Emulator core not linked"
     @Published private(set) var displayUpdatesPerSecond = 0.0
+    private var displayLink: CADisplayLink?
     private var displaySamples = 0
     private var displaySampleStart = DispatchTime.now().uptimeNanoseconds
     private var input = KodeckInput()
@@ -37,7 +52,6 @@ import Darwin
         self.engine?.pause()
         self.engine = engine
         status = "Waiting for Arclet to become active"
-        engine.onFrame = { [weak self] data in self?.draw(data) }
         engine.onFailure = { [weak self] error in self?.status = error }
         engine.onStatus = { [weak self] status in self?.status = status }
     }
@@ -64,7 +78,7 @@ import Darwin
     }
 
     func refreshDisplay() {
-        if let frame = engine?.takeFrame() { draw(frame) }
+        if let frame = engine?.takeFrame().changedFrame { draw(frame) }
         let t = DispatchTime.now().uptimeNanoseconds
         let elapsed = t - displaySampleStart
         if elapsed >= 1_000_000_000 {
@@ -82,11 +96,22 @@ import Darwin
     func clear() { input.cancel(); held = []; thumb = .zero }
     func active(_ on: Bool) {
         if on {
+            guard displayLink == nil, engine != nil else { return }
             displaySampleStart = DispatchTime.now().uptimeNanoseconds
             displaySamples = 0
             displayUpdatesPerSecond = 0
+            let target = KodeckDisplayLinkTarget(self)
+            let link = CADisplayLink(target: target, selector: #selector(KodeckDisplayLinkTarget.tick(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            displayLink = link
+            link.add(to: .main, forMode: .common)
             engine?.resume()
-        } else { clear(); engine?.pause() }
+        } else {
+            displayLink?.invalidate()
+            displayLink = nil
+            clear()
+            engine?.pause()
+        }
     }
     func startEmbeddedGuest() {
         #if ARCLET_EMBEDDED_QEMU
@@ -209,7 +234,6 @@ struct ConsoleView: View {
     @State private var diagnosticRelaunch = false
     @StateObject private var panel = KodeckPanel()
     @Environment(\.scenePhase) private var phase
-    private let frameTick = Timer.publish(every: 1.0 / 60.0, on: .main, in: .common).autoconnect()
     private let inputTick = Timer.publish(every: 0.065, on: .main, in: .common).autoconnect()
     private let mint = Color(red: 0.65, green: 0.9, blue: 0.66)
 
@@ -276,9 +300,6 @@ struct ConsoleView: View {
         .onChange(of: phase) { newPhase in
             if requestedLaunch { panel.active(newPhase == .active) }
         }
-        .onReceive(frameTick) { _ in
-            if requestedLaunch && phase == .active { panel.refreshDisplay() }
-        }
         .onReceive(inputTick) { _ in
             if requestedLaunch && phase == .active { panel.pulseInput() }
         }
@@ -307,16 +328,23 @@ struct ConsoleView: View {
                                                    appropriateFor: nil, create: false)
         let url = support?.appendingPathComponent("Arclet-Boot.txt")
         let deadline = DispatchTime.now().uptimeNanoseconds + 210_000_000_000
+        var catalogReady = false
+        var catalogDNSFailure = false
         while !Task.isCancelled && DispatchTime.now().uptimeNanoseconds < deadline {
             let text = url.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
-            if text.contains("[netdiag] service=worker stage=store_end ")
-                && text.contains("First nonblank framebuffer received") {
+            let readiness = SimulatorStoreCatalogGate.readiness(text)
+            catalogDNSFailure = catalogDNSFailure || readiness.dnsFailure
+            if readiness.ready && text.contains("First nonblank framebuffer received") {
+                catalogReady = true
                 break
             }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
-        guard !Task.isCancelled, DispatchTime.now().uptimeNanoseconds < deadline else {
-            log.write("Simulator Store: initial catalog deadline")
+        guard !Task.isCancelled else { return }
+        guard catalogReady else {
+            log.write(catalogDNSFailure
+                      ? "Simulator Store: guest DNS failed before a successful catalog HTTP 200 after SNTP sync"
+                      : "Simulator Store: no catalog HTTP 200 after SNTP sync before deadline")
             return
         }
         log.write("Simulator Store: driving launcher controls")
@@ -495,38 +523,10 @@ struct ConsoleView: View {
 }
 
 #if ARCLET_EMBEDDED_QEMU
-private final class FrameMailbox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var frame: Data?
-    private var sawVisibleFrame = false
-    var hasVisibleFrame: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return sawVisibleFrame
-    }
-    func offer(_ bytes: UnsafePointer<UInt8>, count: Int) {
-        guard count == KodeckVideo.width * KodeckVideo.height * 2 else { return }
-        let copy = Data(bytes: bytes, count: count)
-        lock.lock()
-        if sawVisibleFrame || copy.contains(where: { $0 != 0 }) {
-            sawVisibleFrame = true
-            frame = copy
-        }
-        lock.unlock()
-    }
-    func take() -> Data? {
-        lock.lock()
-        defer { lock.unlock() }
-        let value = frame
-        frame = nil
-        return value
-    }
-}
-
 private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
                                _ context: UnsafeMutableRawPointer?) {
     guard let bytes, let context else { return }
-    Unmanaged<FrameMailbox>.fromOpaque(context).takeUnretainedValue().offer(bytes, count: count)
+    Unmanaged<KodeckFrameMailbox>.fromOpaque(context).takeUnretainedValue().offer(bytes, count: count)
 }
 
 private func receiveBootTrace(_ text: UnsafePointer<CChar>?) {
@@ -626,7 +626,7 @@ private final class ArcletNative: @unchecked Sendable {
 
 @MainActor private final class EmbeddedKodeckEngine: KodeckEngine {
     static let shared = EmbeddedKodeckEngine()
-    private let mailbox = FrameMailbox()
+    private let mailbox = KodeckFrameMailbox()
     private var native: ArcletNative?
     private var wantsPause = false
     private enum BootPhase: String {
@@ -642,12 +642,11 @@ private final class ArcletNative: @unchecked Sendable {
     private var guestDispatchedAt: UInt64?
     private var startupWatchdog: Task<Void, Never>?
     var onStatus: ((String) -> Void)?
-    var onFrame: ((Data) -> Void)?
     var onFailure: ((String) -> Void)?
 
-    func takeFrame() -> Data? {
+    func takeFrame() -> KodeckFrameSample {
         let frame = mailbox.take()
-        if frame != nil && !startupFinished {
+        if frame.changedFrame != nil && !startupFinished {
             ArcletBootLog.shared.write("First nonblank framebuffer received")
             startupFinished = true
             startupWatchdog?.cancel()
@@ -677,10 +676,8 @@ private final class ArcletNative: @unchecked Sendable {
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) }
                 catch { return }
                 guard let self, !self.startupFinished else { return }
-                if box.hasVisibleFrame {
-                    if let frame = self.takeFrame() { self.onFrame?(frame) }
-                    return
-                }
+                // Only the display link can take and present a frame.
+                if box.hasVisibleFrame { return }
                 let now = DispatchTime.now().uptimeNanoseconds
                 if let guestStart = self.guestDispatchedAt {
                     let elapsed = (now - guestStart) / 1_000_000_000
@@ -794,7 +791,7 @@ private final class ArcletNative: @unchecked Sendable {
         }
     }
 
-    nonisolated private static func runGuest(_ arguments: [String], mailbox: FrameMailbox, native: ArcletNative) throws -> Int32 {
+    nonisolated private static func runGuest(_ arguments: [String], mailbox: KodeckFrameMailbox, native: ArcletNative) throws -> Int32 {
         var argv = arguments.map { strdup($0) }
         guard argv.allSatisfy({ $0 != nil }) else {
             argv.forEach { free($0) }

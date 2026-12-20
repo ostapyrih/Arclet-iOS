@@ -19,7 +19,7 @@ class Gates(unittest.TestCase):
         rows = [row(*x) for x in module.GATES]
         accepted = row("system_store", "accepted", 0)
         rows.insert(5, accepted)
-        log = BASE + "".join(rows)
+        log = BASE + "".join(rows[:2]) + row("worker", "store_start", 0) + row("http", "body_end", 200) + "".join(rows[2:])
         self.assertEqual(module.evaluate(log, DIGEST), len(module.GATES))
         self.assertEqual(module.evaluate(log, "b" * 64), 0)
         self.assertLess(module.evaluate(log.replace(accepted, ""), DIGEST), len(module.GATES))
@@ -28,6 +28,19 @@ class Gates(unittest.TestCase):
         self.assertLess(module.evaluate(log.replace(rows[7], "raw guest payload\n"), DIGEST), len(module.GATES))
         with self.assertRaises(RuntimeError):
             module.evaluate(log.replace(rows[-1], row("system_store", "worker_end", -1)), DIGEST)
+
+    def test_dns_failure_with_completed_worker_never_unlocks_controls(self):
+        sync = row("time", "sntp_ready", 0)
+        start = row("worker", "store_start", 0)
+        finish = row("worker", "store_end", 0)
+        http200 = row("http", "body_end", 200)
+        dns = row("http", "dns_failed", 32769)
+        self.assertEqual(module.catalog_checkpoint(http200 + sync + start + dns + finish), (False, True))
+        self.assertEqual(module.catalog_checkpoint(sync + http200 + start + finish), (False, False))
+        self.assertEqual(module.catalog_checkpoint(sync + start + dns + finish + start + http200 + finish), (True, True))
+        falsely_driven = BASE + sync + start + dns + finish + "".join(row(*gate) for gate in module.GATES if gate != ("time", "sntp_ready", 0))
+        self.assertEqual(module.evaluate(falsely_driven, DIGEST), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

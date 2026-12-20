@@ -59,6 +59,30 @@ class StudioFactoryTest(unittest.TestCase):
     def test_signed_studio_factory(self):
         self.assertEqual(self.checked(self.inputs()), ("0.2.6", self.image))
 
+    def test_signed_simulator_cannot_cross_device_lane(self):
+        self.image += stage.SIMULATOR_SNTP_MARKER
+        entry = self.manifest["factory"]["studio-s3"]
+        entry.update(size=len(self.image), sha512=hashlib.sha512(self.image).hexdigest())
+        self.manifest["simulator_only"] = True
+        files, manifest_digest = self.local_inputs()
+        read = lambda name, maximum: files[name]
+        self.assertEqual(stage.verified_local_factory(
+            read, OPENSSL, manifest_digest, self.root, simulator_fixture=True), ("0.2.6", self.image))
+        with self.assertRaisesRegex(ValueError, "simulator-only"):
+            stage.verified_local_factory(read, OPENSSL, manifest_digest, self.root)
+        with self.assertRaisesRegex(ValueError, "simulator-only"):
+            self.checked(self.inputs())
+        self.manifest.pop("simulator_only")
+        files, manifest_digest = self.local_inputs()
+        with self.assertRaisesRegex(ValueError, "Factory bytes"):
+            stage.verified_local_factory(lambda name, maximum: files[name], OPENSSL, manifest_digest, self.root)
+
+    def test_signed_production_cannot_be_substituted_for_simulator_fixture(self):
+        files, manifest_digest = self.local_inputs()
+        with self.assertRaisesRegex(ValueError, "simulator-only"):
+            stage.verified_local_factory(lambda name, maximum: files[name],
+                                         OPENSSL, manifest_digest, self.root, simulator_fixture=True)
+
     def local_inputs(self):
         files = self.inputs()
         manifest = files[stage.CHANNEL + "firmware.json"]

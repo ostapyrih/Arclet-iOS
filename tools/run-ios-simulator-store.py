@@ -24,10 +24,37 @@ def sim(*args, env=None, timeout=120):
     return subprocess.check_output(("xcrun", "simctl", *args), text=True, env=env, timeout=timeout)
 
 
+def catalog_checkpoint(log):
+    synced = active = got_body = dns_failure = False
+    for line in log.splitlines():
+        match = POINT.fullmatch(line)
+        if not match:
+            continue
+        service, stage, value = match.groups()
+        event = service, stage, int(value)
+        if event == ("time", "sntp_ready", 0):
+            synced = True
+        if not synced:
+            continue
+        if event == ("worker", "store_start", 0):
+            active, got_body = True, False
+        elif active:
+            if event == ("http", "body_end", 200):
+                got_body = True
+            if (service, stage) == ("http", "dns_failed"):
+                dns_failure = True
+            if (service, stage) == ("worker", "store_end"):
+                if got_body and event[2] == 0:
+                    return True, dns_failure
+                active = False
+    return False, dns_failure
+
+
 def evaluate(log, digest):
     if (f"Guest storage: network diagnostic factory sha256 {digest}" not in log
             or "First nonblank framebuffer received" not in log
-            or "Simulator Store: driving launcher controls" not in log):
+            or "Simulator Store: driving launcher controls" not in log
+            or not catalog_checkpoint(log)[0]):
         return 0
     gate = 0
     installing = False
@@ -87,6 +114,10 @@ def run(app, log_output, bundle_id):
                 if gate == len(GATES):
                     print("PASS: real iPhone Simulator booted the expected signed guest, got network, installed and verified Store", flush=True)
                     return
+            if "Simulator Store: guest DNS failed before a successful catalog HTTP 200 after SNTP sync" in data:
+                raise RuntimeError("Guest DNS failed before a successful catalog HTTP 200 after SNTP sync")
+            if "Simulator Store: no catalog HTTP 200 after SNTP sync before deadline" in data:
+                raise RuntimeError("Guest did not return a catalog HTTP 200 after SNTP sync")
             time.sleep(2)
         raise RuntimeError(f"Store checkpoint timeout: next required gate {GATES[gate]}")
     finally:

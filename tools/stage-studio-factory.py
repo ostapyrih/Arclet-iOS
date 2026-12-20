@@ -43,6 +43,19 @@ def verify_ed25519(openssl, public_key, data, signature):
         )
 
 
+SIMULATOR_SNTP_MARKER = b"arclet-studio-simulator-sntp-fixture-v1"
+
+
+def check_factory_mode(manifest, image, simulator_fixture):
+    data = json.loads(manifest)
+    if "simulator_only" in data and data["simulator_only"] is not True:
+        raise ValueError("Invalid signed simulator-only marker")
+    if (data.get("simulator_only") is True) != simulator_fixture:
+        raise ValueError("Wrong firmware lane: simulator-only artifacts cannot be packaged for devices")
+    if (SIMULATOR_SNTP_MARKER in image) != simulator_fixture:
+        raise ValueError("Factory bytes do not match the authorized simulator lane")
+
+
 def factory_descriptor(manifest, signature, openssl, root=ROOT):
     if len(signature) != 200:
         raise ValueError("Invalid Arclet manifest signature length")
@@ -82,10 +95,11 @@ def verified_factory(fetch, openssl, root=ROOT):
     image = fetch(url, size)
     if len(image) != size or hashlib.sha512(image).hexdigest() != digest:
         raise ValueError("Studio S3 factory failed signed length or SHA-512 check")
+    check_factory_mode(manifest, image, False)
     return version, image
 
 
-def verified_local_factory(read, openssl, expected_manifest_sha256, root=ROOT):
+def verified_local_factory(read, openssl, expected_manifest_sha256, root=ROOT, *, simulator_fixture=False):
     if not re.fullmatch(r"[a-fA-F0-9]{64}", expected_manifest_sha256 or ""):
         raise ValueError("An exact SHA-256 for the diagnostic package manifest is required")
     manifest = read("firmware.json", MAX_MANIFEST)
@@ -96,6 +110,7 @@ def verified_local_factory(read, openssl, expected_manifest_sha256, root=ROOT):
     image = read("factory-studio-s3.bin", size)
     if len(image) != size or hashlib.sha512(image).hexdigest() != digest:
         raise ValueError("Studio S3 factory failed signed length or SHA-512 check")
+    check_factory_mode(manifest, image, simulator_fixture)
     return version, image
 
 
@@ -130,12 +145,28 @@ def main():
     source.add_argument("--directory", type=Path)
     source.add_argument("--archive", type=Path)
     parser.add_argument("--manifest-sha256")
+    parser.add_argument("--simulator-root-pub", type=Path,
+                        help="read the ephemeral packaging root (only for local simulator fixture)")
+    parser.add_argument("--simulator-fixture", action="store_true",
+                        help="require signed simulator-only metadata and matching factory bytes")
     args = parser.parse_args()
+    if args.simulator_fixture and not (args.archive or args.directory):
+        parser.error("--simulator-fixture requires a local signed diagnostic package")
+    if args.simulator_root_pub and not args.simulator_fixture:
+        parser.error("--simulator-root-pub is only permitted for a simulator fixture")
+    root = ROOT
+    if args.simulator_root_pub:
+        root_text = args.simulator_root_pub.read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"[a-fA-F0-9]{64}", root_text):
+            parser.error("Expected one raw Ed25519 public key in hexadecimal")
+        root = bytes.fromhex(root_text)
     if args.directory:
-        version, image = verified_local_factory(directory_reader(args.directory), args.openssl, args.manifest_sha256)
+        version, image = verified_local_factory(directory_reader(args.directory), args.openssl, args.manifest_sha256,
+                                                root, simulator_fixture=args.simulator_fixture)
     elif args.archive:
         with zipfile.ZipFile(args.archive) as bundle:
-            version, image = verified_local_factory(archive_reader(bundle), args.openssl, args.manifest_sha256)
+            version, image = verified_local_factory(archive_reader(bundle), args.openssl, args.manifest_sha256,
+                                                    root, simulator_fixture=args.simulator_fixture)
     elif args.manifest_sha256:
         parser.error("--manifest-sha256 is only valid for a local diagnostic package")
     else:
