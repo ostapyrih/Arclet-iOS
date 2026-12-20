@@ -15,6 +15,12 @@ on:
         description: Exact SHA-256 of the diagnostic firmware.json
         type: string
         required: false
+  pull_request:
+    branches: [ios-alpha11-netdiag]
+    paths:
+      - '.github/workflows/ios-core-probe.yml'
+      - 'ArcletPad/**'
+      - 'tools/run-ios-simulator-store.py'
   push:
     branches: [main, ios-alpha11-netdiag, ios-simulator-store-test]
     paths:
@@ -62,9 +68,9 @@ jobs:
           "$RUNNER_TEMP/arclet-touch-tests"
       - name: Select a matching Apple SDK and sysroot
         env:
-          STORE_SIMULATOR: ${{ inputs.simulator_store_test || (github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') }}
-          ARTIFACT_ID: ${{ inputs.diagnostic_artifact_id || ((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') && '17368193789') || '' }}
-          MANIFEST_SHA256: ${{ inputs.diagnostic_manifest_sha256 || ((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') && '06e7036b82c3d9e80739dcffbf3a9dc212be795c8e32ed33730670674a99da8d') || '' }}
+          STORE_SIMULATOR: ${{ inputs.simulator_store_test || (((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') || (github.event_name == 'pull_request' && github.base_ref == 'ios-alpha11-netdiag' && github.head_ref == 'ios-simulator-store-test' && github.event.pull_request.head.repo.full_name == github.repository))) }}
+          ARTIFACT_ID: ${{ inputs.diagnostic_artifact_id || ((((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') || (github.event_name == 'pull_request' && github.base_ref == 'ios-alpha11-netdiag' && github.head_ref == 'ios-simulator-store-test' && github.event.pull_request.head.repo.full_name == github.repository))) && '17368193789') || '' }}
+          MANIFEST_SHA256: ${{ inputs.diagnostic_manifest_sha256 || ((((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') || (github.event_name == 'pull_request' && github.base_ref == 'ios-alpha11-netdiag' && github.head_ref == 'ios-simulator-store-test' && github.event.pull_request.head.repo.full_name == github.repository))) && '06e7036b82c3d9e80739dcffbf3a9dc212be795c8e32ed33730670674a99da8d') || '' }}
         run: |
           set -euo pipefail
           xcodebuild -version
@@ -102,12 +108,12 @@ jobs:
           python3 tools/stage-studio-factory.py --openssl "$(brew --prefix openssl@3)/bin/openssl" \
             --output "$RUNNER_TEMP/studio-s3-factory.bin"
       - name: Verify the optional signed diagnostic package
-        if: ${{ inputs.diagnostic_artifact_id != '' || inputs.diagnostic_manifest_sha256 != '' || (github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') }}
+        if: ${{ inputs.diagnostic_artifact_id != '' || inputs.diagnostic_manifest_sha256 != '' || (((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') || (github.event_name == 'pull_request' && github.base_ref == 'ios-alpha11-netdiag' && github.head_ref == 'ios-simulator-store-test' && github.event.pull_request.head.repo.full_name == github.repository))) }}
         working-directory: arclet-ios-source
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ inputs.diagnostic_artifact_id || ((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') && '17368193789') || '' }}
-          MANIFEST_SHA256: ${{ inputs.diagnostic_manifest_sha256 || ((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') && '06e7036b82c3d9e80739dcffbf3a9dc212be795c8e32ed33730670674a99da8d') || '' }}
+          ARTIFACT_ID: ${{ inputs.diagnostic_artifact_id || ((((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') || (github.event_name == 'pull_request' && github.base_ref == 'ios-alpha11-netdiag' && github.head_ref == 'ios-simulator-store-test' && github.event.pull_request.head.repo.full_name == github.repository))) && '17368193789') || '' }}
+          MANIFEST_SHA256: ${{ inputs.diagnostic_manifest_sha256 || ((((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') || (github.event_name == 'pull_request' && github.base_ref == 'ios-alpha11-netdiag' && github.head_ref == 'ios-simulator-store-test' && github.event.pull_request.head.repo.full_name == github.repository))) && '06e7036b82c3d9e80739dcffbf3a9dc212be795c8e32ed33730670674a99da8d') || '' }}
         run: |
           set -euo pipefail
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
@@ -823,7 +829,7 @@ jobs:
           fi
           echo "iOS 15 test app includes the signed release channel Studio S3 factory and embedded runtime frameworks."
       - name: Run real iPhone Simulator Store test
-        if: inputs.simulator_store_test || (github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test')
+        if: inputs.simulator_store_test || (((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') || (github.event_name == 'pull_request' && github.base_ref == 'ios-alpha11-netdiag' && github.head_ref == 'ios-simulator-store-test' && github.event.pull_request.head.repo.full_name == github.repository)))
         working-directory: arclet-ios-source
         run: |
           set -euo pipefail
@@ -838,7 +844,7 @@ jobs:
           codesign --verify --deep --strict "$APP"
           python3 tools/run-ios-simulator-store.py --app "$APP" --log "$RUNNER_TEMP/Arclet-Simulator-Boot.txt"
       - name: Upload private Simulator boot log
-        if: always() && (inputs.simulator_store_test || (github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test'))
+        if: always() && (inputs.simulator_store_test || (((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') || (github.event_name == 'pull_request' && github.base_ref == 'ios-alpha11-netdiag' && github.head_ref == 'ios-simulator-store-test' && github.event.pull_request.head.repo.full_name == github.repository))))
         uses: actions/upload-artifact@v4
         with:
           name: ArcletPad-iPhoneSimulator-Store
@@ -846,7 +852,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - name: Package and verify unsigned iPhoneOS IPA
-        if: ${{ !(inputs.simulator_store_test || (github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test')) }}
+        if: ${{ !(inputs.simulator_store_test || (((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') || (github.event_name == 'pull_request' && github.base_ref == 'ios-alpha11-netdiag' && github.head_ref == 'ios-simulator-store-test' && github.event.pull_request.head.repo.full_name == github.repository)))) }}
         run: |
           set -euo pipefail
           APP="$RUNNER_TEMP/arclet-app-build/ArcletPad.app"
@@ -878,7 +884,7 @@ jobs:
           fi
           echo 'Unsigned iPhoneOS IPA: ordinary iOS installation requires signing and provisioning.'
       - name: Upload unsigned IPA to the private Actions run
-        if: ${{ !(inputs.simulator_store_test || (github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test')) }}
+        if: ${{ !(inputs.simulator_store_test || (((github.event_name == 'push' && github.ref == 'refs/heads/ios-simulator-store-test') || (github.event_name == 'pull_request' && github.base_ref == 'ios-alpha11-netdiag' && github.head_ref == 'ios-simulator-store-test' && github.event.pull_request.head.repo.full_name == github.repository)))) }}
         uses: actions/upload-artifact@v4
         with:
           name: ArcletPad-iOS15-arm64-unsigned
