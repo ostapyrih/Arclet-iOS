@@ -23,19 +23,27 @@ swiftc ArcletPad/Kodeck.swift ArcletPad/RGB565.swift Tests/main.swift -o /tmp/ar
 /tmp/arclet-ios-tests/adapter
 ```
 
-## Build and smoke-test the guest on desktop
+## Smoke-test the signed guest on desktop
+
+The guest workflow downloads the same signed Studio S3 factory as the iOS build. It verifies the manifest, size and digest once and boots the same image as Kodeck and Mono; it does not rebuild Arclet OS. To run the native-QEMU check locally with Espressif QEMU and OpenSSL 3:
 
 ```sh
-bash tools/build-kodeck-guest.sh /path/to/Arclet
-python3 tools/check-kodeck-boot.py --qemu /path/to/qemu-system-xtensa \
-  --factory /path/to/Arclet/.pio/studio-build/studio-kodeck-v05/firmware.factory.bin
+WORK=$(mktemp -d)
+mkdir -p "$WORK/studio-s3"
+python3 tools/stage-studio-factory.py --output "$WORK/studio-s3/firmware.factory.bin"
+curl -fsSL https://raw.githubusercontent.com/ostapyrih/Arclet/ffcca61e7d8c54621af2dae122ed5581474f861c/os/tools/check-studio-s3-boot.py \
+  -o "$WORK/check-studio-s3-boot.py"
+for profile in kodeck mono; do
+  python3 "$WORK/check-studio-s3-boot.py" --qemu /path/to/qemu-system-xtensa \
+    --factory "$WORK/studio-s3/firmware.factory.bin" --profile "$profile" || exit 1
+done
 ```
 
-This test is offline and reports only guest UART readiness, not playable FPS or iOS compatibility. Record the Arclet OS source and QEMU versions alongside results.
+The boot check is offline and proves guest UART readiness and profile selection, not playable FPS or iOS compatibility. Record the verified firmware and QEMU versions alongside results.
 
 ## Next gate: boot Kodeck locally
 
-- Use an in-process Espressif QEMU Xtensa core. The interpreter is the portable baseline; benchmark native TCG separately if the installed device runtime already permits it. The app does not change the device's security configuration. Use the Kodeck developer emulator factory, not a physical-device factory image.
+- Use an in-process Espressif QEMU Xtensa core. The interpreter is the portable baseline; benchmark native TCG separately if the installed device runtime already permits it. The app does not change the device's security configuration. Use the signed shared Studio S3 factory, not a physical-device factory image.
 - Keep the Kodeck profile: ESP32-S3, 16 MiB persistent virtual flash in the private app container, 8 MiB octal PSRAM, 320×240 RGB565 scanout, UART0 for control and logs. Connect these to `KodeckEngine` without SDL or desktop FIFO snapshots.
 - The panel uses the Kodeck layout: left stick, right A/B/X/Y diamond, L/R shoulders, and Home. The existing firmware adapter maps the stick to directional deflections, not proportional analog travel. Treat touchscreen-as-guest-peripheral, SD and audio as separate tests.
 - On the physical iPhone 6s with networking off: boot to Arclet Home; check simultaneous controls, start an unchanged signed package accepted by the guest and verify persistent flash over restart. Measure startup, FPS and input latency on the phone before calling it playable.

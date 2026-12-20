@@ -1,4 +1,4 @@
-name: Kodeck firmware smoke test
+name: Signed Studio S3 guest smoke
 
 on:
   workflow_dispatch:
@@ -6,52 +6,52 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/kodeck-guest.yml'
-      - 'tools/**'
+      - 'tools/*studio-factory.py'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/kodeck-guest.yml'
+      - 'tools/*studio-factory.py'
 
 permissions:
   contents: read
 
 jobs:
   boot:
-    name: Offline Kodeck guest on desktop QEMU
+    name: Offline Kodeck and Mono on desktop QEMU
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
         with:
-          repository: ostapyrih/Arclet
-          ref: 3798af103c244b7028211f26188b7715b382ef3d # Arclet v0.2.6
-          path: arclet-os
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install firmware build tools
-        run: python -m pip install platformio pillow
-      - name: Build Kodeck Studio factory
-        run: bash tools/build-kodeck-guest.sh arclet-os
-      - uses: actions/upload-artifact@v4
+      - name: Verify the shared Studio S3 release factory
+        run: |
+          python3 tools/test-studio-factory.py
+          mkdir -p "$RUNNER_TEMP/studio-s3"
+          python3 tools/stage-studio-factory.py --output "$RUNNER_TEMP/studio-s3/firmware.factory.bin"
+          sha512sum "$RUNNER_TEMP/studio-s3/firmware.factory.bin"
+      - uses: actions/checkout@v4
         with:
-          name: Kodeck Studio factory
-          path: arclet-os/.pio/studio-build/studio-kodeck-v05/firmware.factory.bin
-          if-no-files-found: error
-          retention-days: 7
+          repository: ostapyrih/Arclet
+          ref: ffcca61e7d8c54621af2dae122ed5581474f861c # Boot contract from Arclet OS v0.2.7
+          path: arclet-boot-contract
+          sparse-checkout: os/tools/check-studio-s3-boot.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: espressif/qemu
-          ref: esp-develop-9.2.2-20261109
+          ref: 7411393a2f61e6f0b05af00276d30780769e0839 # esp-develop-9.2.2-20261109
           path: esp-qemu
           persist-credentials: false
       - name: Install QEMU dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends build-essential ninja-build pkg-config libglib2.0-dev libpixman-1-dev libfdt-dev libslirp-dev libgcrypt20-dev
-      - name: Prepare identical smoke inputs
-        run: |
-          # Keep serial stdin open, as Arclet Studio does with its QEMU subprocess.
-          sed 's/stdin=subprocess.DEVNULL/stdin=subprocess.PIPE/' tools/check-kodeck-boot.py > "$RUNNER_TEMP/check-kodeck-boot.py"
-          test -s arclet-os/.pio/studio-build/studio-kodeck-v05/firmware.factory.bin
       - name: Test the official native QEMU build as a control
         id: native
         continue-on-error: true
@@ -63,33 +63,46 @@ jobs:
           QEMU=$(find "$RUNNER_TEMP/native-qemu" -type f -name qemu-system-xtensa -print -quit)
           test -x "$QEMU"
           "$QEMU" --version
-          python "$RUNNER_TEMP/check-kodeck-boot.py" --qemu "$QEMU" --factory arclet-os/.pio/studio-build/studio-kodeck-v05/firmware.factory.bin --timeout 60
+          PROBE=arclet-boot-contract/os/tools/check-studio-s3-boot.py
+          FACTORY="$RUNNER_TEMP/studio-s3/firmware.factory.bin"
+          status=0
+          for profile in kodeck mono; do
+            echo "Native QEMU: $profile"
+            python3 "$PROBE" --qemu "$QEMU" --factory "$FACTORY" --profile "$profile" --timeout 60 || status=1
+          done
+          exit "$status"
       - name: Compile the Xtensa interpreter
         run: |
           mkdir -p esp-qemu/build
           cd esp-qemu/build
-          ../configure --target-list=xtensa-softmmu --enable-tcg-interpreter --disable-docs --disable-werror --disable-gtk --disable-sdl
+          ../configure --target-list=xtensa-softmmu --enable-tcg-interpreter --enable-gcrypt --disable-docs --disable-werror --disable-gtk --disable-sdl
+          grep -Eq '^#define[[:space:]]+CONFIG_TCG_INTERPRETER([[:space:]]+1)?[[:space:]]*$' config-host.h
           ninja -j 4 qemu-system-xtensa
           ./qemu-system-xtensa --version
-      - name: Check Kodeck boot with the interpreter
+      - name: Check both profiles with the interpreter
         id: interpreter
-        continue-on-error: true
         run: |
-          python "$RUNNER_TEMP/check-kodeck-boot.py" --qemu "$PWD/esp-qemu/build/qemu-system-xtensa" --factory arclet-os/.pio/studio-build/studio-kodeck-v05/firmware.factory.bin --timeout 65
-      - name: Retry the interpreter with deterministic guest time
-        if: steps.interpreter.outcome == 'failure'
-        id: deterministic
-        continue-on-error: true
-        run: |
-          printf '#!/bin/sh\nexec "%s" -accel tcg,thread=single -icount shift=3,sleep=off "$@"\n' "$PWD/esp-qemu/build/qemu-system-xtensa" > "$RUNNER_TEMP/qemu-deterministic"
-          chmod +x "$RUNNER_TEMP/qemu-deterministic"
-          python "$RUNNER_TEMP/check-kodeck-boot.py" --qemu "$RUNNER_TEMP/qemu-deterministic" --factory arclet-os/.pio/studio-build/studio-kodeck-v05/firmware.factory.bin --timeout 90
+          PROBE=arclet-boot-contract/os/tools/check-studio-s3-boot.py
+          FACTORY="$RUNNER_TEMP/studio-s3/firmware.factory.bin"
+          QEMU="$PWD/esp-qemu/build/qemu-system-xtensa"
+          DETERMINISTIC="$RUNNER_TEMP/qemu-deterministic"
+          printf '#!/bin/sh\nexec "%s" -accel tcg,thread=single -icount shift=3,sleep=off "$@"\n' "$QEMU" > "$DETERMINISTIC"
+          chmod +x "$DETERMINISTIC"
+          status=0
+          for profile in kodeck mono; do
+            echo "Interpreted QEMU: $profile"
+            if python3 "$PROBE" --qemu "$QEMU" --factory "$FACTORY" --profile "$profile" --timeout 65; then
+              echo "$profile: interpreter passed"
+            else
+              echo "Deterministic retry: $profile"
+              python3 "$PROBE" --qemu "$DETERMINISTIC" --factory "$FACTORY" --profile "$profile" --timeout 90 || status=1
+            fi
+          done
+          exit "$status"
       - name: Report boot outcomes
         if: always()
         env:
           NATIVE: ${{ steps.native.outcome }}
           INTERPRETER: ${{ steps.interpreter.outcome }}
-          DETERMINISTIC: ${{ steps.deterministic.outcome }}
         run: |
-          echo "Native: $NATIVE; interpreted: $INTERPRETER; deterministic: $DETERMINISTIC"
-          [[ "$INTERPRETER" == success || "$DETERMINISTIC" == success ]]
+          echo "Native control: $NATIVE; interpreted/deterministic: $INTERPRETER"
