@@ -2,8 +2,7 @@ import Combine
 import SwiftUI
 import UIKit
 import CoreGraphics
-#if canImport(ArcletQemu)
-import ArcletQemu
+#if ARCLET_EMBEDDED_QEMU
 import CryptoKit
 import Darwin
 #endif
@@ -87,7 +86,7 @@ import Darwin
         } else { clear(); engine?.pause() }
     }
     func startEmbeddedGuest() {
-        #if canImport(ArcletQemu)
+        #if ARCLET_EMBEDDED_QEMU
         connect(EmbeddedKodeckEngine.shared)
         #endif
     }
@@ -154,7 +153,10 @@ private final class ArcletBootLog: @unchecked Sendable {
     func snapshot() throws -> URL {
         lock.lock()
         defer { lock.unlock() }
-        guard let current else { throw CocoaError(.fileNoSuchFile) }
+        let current = try current ?? FileManager.default
+            .url(for: .applicationSupportDirectory, in: .userDomainMask,
+                 appropriateFor: nil, create: false)
+            .appendingPathComponent("Arclet-Boot.txt")
         let destination = FileManager.default.temporaryDirectory.appendingPathComponent("Arclet-Boot-Share.txt")
         let previous = current.deletingLastPathComponent().appendingPathComponent("Arclet-Boot-Previous.txt")
         var data = try Data(contentsOf: current)
@@ -181,6 +183,7 @@ private struct BootLogSheet: UIViewControllerRepresentable {
 
 struct ConsoleView: View {
     @AppStorage("showPerformanceOverlay") private var showPerformanceOverlay = false
+    @State private var requestedLaunch = false
     @State private var shareLog: BootLogShare?
     @State private var logUnavailable = false
     @State private var resetUnavailable = false
@@ -234,9 +237,8 @@ struct ConsoleView: View {
         } message: {
             Text("The virtual console hasn't started. Close and reopen Arclet to retry startup.")
         }
-        .task(id: phase) {
-            panel.startEmbeddedGuest()
-            panel.active(phase == .active)
+        .onChange(of: phase) { newPhase in
+            if requestedLaunch { panel.active(newPhase == .active) }
         }
         .onReceive(tick) { _ in if phase == .active { panel.pulse() } }
         .onDisappear { panel.active(false) }
@@ -247,6 +249,18 @@ struct ConsoleView: View {
             RoundedRectangle(cornerRadius: 8).fill(Color.black)
             if let image = panel.image {
                 Image(decorative: image, scale: 1).resizable().interpolation(.none)
+            } else if !requestedLaunch {
+                Button {
+                    requestedLaunch = true
+                    panel.startEmbeddedGuest()
+                    panel.active(phase == .active)
+                } label: {
+                    Label("Start Arclet", systemImage: "play.fill")
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(mint)
             } else {
                 Text(panel.status).font(.system(.caption2, design: .monospaced))
                     .multilineTextAlignment(.center).foregroundColor(.secondary).padding(5)
@@ -394,7 +408,7 @@ struct ConsoleView: View {
     override func accessibilityActivate() -> Bool { activate?() ?? false }
 }
 
-#if canImport(ArcletQemu)
+#if ARCLET_EMBEDDED_QEMU
 private final class FrameMailbox: @unchecked Sendable {
     private let lock = NSLock()
     private var frame: Data?
@@ -463,9 +477,62 @@ private final class GuestThreadWork: @unchecked Sendable {
     }
 }
 
+/// Load only the embedded iPhoneOS framework from this app's own bundle.
+/// Let the OS loader enforce normal framework signing and resolution.
+private final class ArcletNative: @unchecked Sendable {
+    typealias Frame = @convention(c) (UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?) -> Void
+    typealias Trace = @convention(c) (UnsafePointer<CChar>?) -> Void
+    typealias Run = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?, Frame?, Trace?, UnsafeMutableRawPointer?) -> Int32
+    typealias UART = @convention(c) (UnsafePointer<UInt8>?, Int) -> Int
+    typealias Pause = @convention(c) (Int32) -> Void
+    typealias Query = @convention(c) () -> Int32
+
+    let run: Run
+    let writeUART: UART
+    let pause: Pause
+    let bootStage: Query
+    let requestReset: Query
+    private let handle: UnsafeMutableRawPointer
+
+    init() throws {
+        guard let url = Bundle.main.privateFrameworksURL?
+            .appendingPathComponent("ArcletQemu.framework", isDirectory: true)
+            .appendingPathComponent("ArcletQemu"),
+            FileManager.default.isReadableFile(atPath: url.path) else {
+            throw NSError(domain: "Arclet.EmbeddedFramework", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "The bundled ArcletQemu framework is missing"])
+        }
+        guard let opened = dlopen(url.path, RTLD_NOW | RTLD_LOCAL) else {
+            throw NSError(domain: "Arclet.EmbeddedFramework", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "iOS could not load the bundled QEMU framework"])
+        }
+        do {
+            func symbol<T>(_ name: String, as type: T.Type) throws -> T {
+                guard let address = dlsym(opened, name) else {
+                    throw NSError(domain: "Arclet.EmbeddedFramework", code: 3,
+                                  userInfo: [NSLocalizedDescriptionKey: "Missing QEMU entry point: " + name])
+                }
+                return unsafeBitCast(address, to: type)
+            }
+            run = try symbol("arclet_qemu_run", as: Run.self)
+            writeUART = try symbol("arclet_qemu_uart", as: UART.self)
+            pause = try symbol("arclet_qemu_pause", as: Pause.self)
+            bootStage = try symbol("arclet_qemu_boot_stage", as: Query.self)
+            requestReset = try symbol("arclet_qemu_request_reset", as: Query.self)
+            // Do not unload a live runtime: QEMU owns global notifiers and worker threads.
+            handle = opened
+        } catch {
+            dlclose(opened)
+            throw error
+        }
+    }
+}
+
 @MainActor private final class EmbeddedKodeckEngine: KodeckEngine {
     static let shared = EmbeddedKodeckEngine()
     private let mailbox = FrameMailbox()
+    private var native: ArcletNative?
+    private var wantsPause = false
     private enum BootPhase: String {
         case local = "Preparing local flash and eFuse"
         case checkROM = "Checking the ESP32-S3 boot ROM"
@@ -522,12 +589,12 @@ private final class GuestThreadWork: @unchecked Sendable {
                 if let guestStart = self.guestDispatchedAt {
                     let elapsed = (now - guestStart) / 1_000_000_000
                     let step: String
-                    switch arclet_qemu_boot_stage() {
+                    switch self.native?.bootStage() ?? 0 {
                     case 1: step = "Initializing QEMU"
                     case 2: step = "Waiting for QEMU's first timer callback"
                     case 3: step = "Waiting for the guest to resume"
                     case 4: step = "Waiting for the first visible frame"
-                    default: step = "Starting the emulator thread"
+                    default: step = "Loading the bundled emulator"
                     }
                     if elapsed >= 45 && !self.loggedStall {
                         self.loggedStall = true
@@ -551,16 +618,20 @@ private final class GuestThreadWork: @unchecked Sendable {
     }
     func writeUART(_ bytes: [UInt8]) {
         guard started else { return }
-        bytes.withUnsafeBufferPointer { _ = arclet_qemu_uart($0.baseAddress, $0.count) }
+        bytes.withUnsafeBufferPointer { _ = native?.writeUART($0.baseAddress, $0.count) }
     }
-    func pause() { if started { arclet_qemu_pause(1) } }
+    func pause() {
+        wantsPause = true
+        native?.pause(1)
+    }
     func reset() -> Bool {
-        guard started, arclet_qemu_request_reset() != 0 else { return false }
+        guard started, let native, native.requestReset() != 0 else { return false }
         ArcletBootLog.shared.write("Guest reset requested")
         return true
     }
     func resume() {
-        arclet_qemu_pause(0)
+        wantsPause = false
+        native?.pause(0)
         guard !started else { return }
         started = true
         ArcletBootLog.shared.begin()
@@ -591,7 +662,15 @@ private final class GuestThreadWork: @unchecked Sendable {
                     }
                     let message: String
                     do {
-                        let result = try Self.runGuest(arguments, mailbox: box)
+                        ArcletBootLog.shared.write("Loading bundled QEMU framework")
+                        let native = try ArcletNative()
+                        ArcletBootLog.shared.write("Bundled QEMU framework loaded")
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            self.native = native
+                            native.pause(self.wantsPause ? 1 : 0)
+                        }
+                        let result = try Self.runGuest(arguments, mailbox: box, native: native)
                         ArcletBootLog.shared.write("QEMU returned status \(result)")
                         message = "Arclet stopped (\(result)). Reopen the app to start again."
                     } catch {
@@ -619,7 +698,7 @@ private final class GuestThreadWork: @unchecked Sendable {
         }
     }
 
-    nonisolated private static func runGuest(_ arguments: [String], mailbox: FrameMailbox) throws -> Int32 {
+    nonisolated private static func runGuest(_ arguments: [String], mailbox: FrameMailbox, native: ArcletNative) throws -> Int32 {
         var argv = arguments.map { strdup($0) }
         guard argv.allSatisfy({ $0 != nil }) else {
             argv.forEach { free($0) }
@@ -633,7 +712,7 @@ private final class GuestThreadWork: @unchecked Sendable {
             argv.forEach { free($0) }
         }
         return argv.withUnsafeMutableBufferPointer {
-            arclet_qemu_run(argc, $0.baseAddress, receiveGuestFrame, receiveBootTrace, ctx.toOpaque())
+            native.run(argc, $0.baseAddress, receiveGuestFrame, receiveBootTrace, ctx.toOpaque())
         }
     }
 

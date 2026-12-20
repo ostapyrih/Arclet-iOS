@@ -482,39 +482,23 @@ jobs:
                       CFBundleSupportedPlatforms=['iPhoneOS']), stream)
               print(f'{identity}: iOS 15-compatible')
           PY
-      - name: Link ArcletPad against the embedded emulator
+      - name: Build ArcletPad with deferred emulator loading
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           FRAMEWORKS="$GITHUB_WORKSPACE/esp-qemu/ios-build/Frameworks"
-          QEMU="$FRAMEWORKS/ArcletQemu.framework"
-          mkdir -p "$QEMU/Headers" "$QEMU/Modules"
-          cat >"$QEMU/Headers/ArcletQemu.h" <<'HEADER'
-          #include <stddef.h>
-          #include <stdint.h>
-          typedef void (*ArcletFrameFn)(const uint8_t *, size_t, void *);
-          typedef void (*ArcletBootTraceFn)(const char *);
-          int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, ArcletBootTraceFn trace, void *ctx);
-          size_t arclet_qemu_uart(const uint8_t *bytes, size_t count);
-          void arclet_qemu_pause(int pause);
-          int arclet_qemu_boot_stage(void);
-          int arclet_qemu_request_reset(void);
-          HEADER
-          cat >"$QEMU/Modules/module.modulemap" <<'MODULE'
-          framework module ArcletQemu {
-              umbrella header "ArcletQemu.h"
-              export *
-          }
-          MODULE
           BUILD="$RUNNER_TEMP/arclet-app-build"
           cd "$GITHUB_WORKSPACE/arclet-ios-source"
           xcodebuild -project ArcletPad.xcodeproj -target ArcletPad -configuration Release -sdk iphoneos -arch arm64 \
-            CODE_SIGNING_ALLOWED=NO CONFIGURATION_BUILD_DIR="$BUILD" FRAMEWORK_SEARCH_PATHS="$FRAMEWORKS" \
-            OTHER_LDFLAGS="-framework ArcletQemu" LD_RUNPATH_SEARCH_PATHS='@executable_path/Frameworks' build
+            CODE_SIGNING_ALLOWED=NO CONFIGURATION_BUILD_DIR="$BUILD" SWIFT_ACTIVE_COMPILATION_CONDITIONS=ARCLET_EMBEDDED_QEMU \
+            LD_RUNPATH_SEARCH_PATHS='@executable_path/Frameworks' build
           APP="$BUILD/ArcletPad.app"
           xcrun otool -L "$APP/ArcletPad" | tee "$BUILD/app-links.txt"
-          grep -F '@rpath/ArcletQemu.framework/ArcletQemu' "$BUILD/app-links.txt"
+          if grep -F 'ArcletQemu.framework' "$BUILD/app-links.txt"; then
+            echo '::error::The UI must launch without loading the QEMU framework'
+            exit 1
+          fi
           xcrun vtool -show-build "$APP/ArcletPad" | tee "$BUILD/app-platform.txt"
           grep -Eq 'platform[[:space:]]+IOS' "$BUILD/app-platform.txt"
           grep -Eq 'minos[[:space:]]+15\.0' "$BUILD/app-platform.txt"
@@ -531,7 +515,7 @@ jobs:
           test "$SIZE" -gt 0 && test "$SIZE" -le 16777216
           cp "$SEED" "$APP/kodeck-factory.bin"
           test -s "$APP/kodeck-factory.bin"
-          echo "Linked iOS 15 test app includes Kodeck firmware and the 11 embedded runtime frameworks."
+          echo "iOS 15 test app includes Kodeck firmware and the embedded runtime frameworks."
       - name: Package and verify unsigned iPhoneOS IPA
         run: |
           set -euo pipefail
