@@ -28,6 +28,11 @@ jobs:
           ref: esp-develop-9.2.2-20261109
           path: esp-qemu
           persist-credentials: false
+      - name: Test controller geometry and UART input
+        working-directory: arclet-ios-source
+        run: |
+          xcrun swiftc -swift-version 5 ArcletPad/Kodeck.swift ArcletPad/RGB565.swift Tests/main.swift -o "$RUNNER_TEMP/arclet-touch-tests"
+          "$RUNNER_TEMP/arclet-touch-tests"
       - name: Check that the runner has an iPhoneOS SDK
         run: |
           xcodebuild -version
@@ -133,7 +138,7 @@ jobs:
           static GMutex uart_lock;
           static uint8_t uart[UART_CAPACITY];
           static size_t read_index, write_index;
-          static gint launched, paused_wanted;
+          static gint launched, paused_wanted, boot_stage;
           static uint8_t frame[KODECK_FRAME_BYTES];
           static uint8_t sent_frame[KODECK_FRAME_BYTES];
           static bool has_frame;
@@ -143,7 +148,14 @@ jobs:
           __attribute__((visibility("default")))
           void arclet_qemu_pause(int pause);
           __attribute__((visibility("default")))
+          int arclet_qemu_boot_stage(void);
+          __attribute__((visibility("default")))
           int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, void *ctx);
+
+          int arclet_qemu_boot_stage(void)
+          {
+              return g_atomic_int_get(&boot_stage);
+          }
 
           size_t arclet_qemu_uart(const uint8_t *bytes, size_t count)
           {
@@ -177,6 +189,7 @@ jobs:
               size_t n = 0;
               (void)unused;
               if (g_atomic_int_get(&paused_wanted)) {
+                  g_atomic_int_set(&boot_stage, 3);
                   if (runstate_is_running()) {
                       vm_stop(RUN_STATE_PAUSED);
                   }
@@ -185,6 +198,7 @@ jobs:
               if (runstate_check(RUN_STATE_PAUSED)) {
                   vm_start();
               }
+              g_atomic_int_set(&boot_stage, 4);
               serial = qemu_chr_find("arclet_input");
               if (serial != NULL) {
                   int window = MIN(qemu_chr_be_can_write(serial), (int)sizeof(pending));
@@ -226,7 +240,9 @@ jobs:
               }
               on_frame = cb;
               callback_context = ctx;
+              g_atomic_int_set(&boot_stage, 1);
               qemu_init(argc, argv);
+              g_atomic_int_set(&boot_stage, 2);
               poll_timer = timer_new_ms(QEMU_CLOCK_REALTIME, poll_guest, NULL);
               timer_mod(poll_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
               return qemu_main();
@@ -248,7 +264,7 @@ jobs:
           grep -Eq 'platform[[:space:]]+IOS' platform.txt
           grep -Eq 'minos[[:space:]]+15\.0' platform.txt
           xcrun nm -gU libarclet-qemu-ios.dylib > symbols.txt
-          for export in run uart pause; do grep -Eq " _arclet_qemu_${export}\$" symbols.txt; done
+          for export in run uart pause boot_stage; do grep -Eq " _arclet_qemu_${export}\$" symbols.txt; done
           xcrun otool -L libarclet-qemu-ios.dylib
       - name: Stage and validate iOS embedded frameworks
         run: |
@@ -338,6 +354,7 @@ jobs:
           int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, void *ctx);
           size_t arclet_qemu_uart(const uint8_t *bytes, size_t count);
           void arclet_qemu_pause(int pause);
+          int arclet_qemu_boot_stage(void);
           HEADER
           cat >"$QEMU/Modules/module.modulemap" <<'MODULE'
           framework module ArcletQemu {

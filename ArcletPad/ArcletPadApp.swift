@@ -1,5 +1,6 @@
 import Combine
 import SwiftUI
+import UIKit
 import CoreGraphics
 #if canImport(ArcletQemu)
 import ArcletQemu
@@ -12,6 +13,7 @@ import Darwin
 @MainActor protocol KodeckEngine: AnyObject {
     var onFrame: ((Data) -> Void)? { get set }
     var onFailure: ((String) -> Void)? { get set }
+    var onStatus: ((String) -> Void)? { get set }
     func writeUART(_ bytes: [UInt8])
     func pause()
     func resume()
@@ -21,6 +23,7 @@ import Darwin
 @MainActor final class KodeckPanel: ObservableObject {
     @Published private(set) var image: CGImage?
     @Published private(set) var held: Set<KodeckKey> = []
+    @Published private(set) var thumb: CGPoint = .zero
     @Published private(set) var status = "Emulator core not linked"
     private var input = KodeckInput()
     private var engine: KodeckEngine?
@@ -30,29 +33,33 @@ import Darwin
         clear()
         self.engine?.pause()
         self.engine = engine
-        status = "Preparing Arclet OS. First-time ROM setup may need internet."
+        status = "Waiting for Arclet to become active"
         engine.onFrame = { [weak self] data in self?.draw(data) }
         engine.onFailure = { [weak self] error in self?.status = error }
+        engine.onStatus = { [weak self] status in self?.status = status }
     }
-    func set(_ key: KodeckKey, down: Bool) {
-        let wasDown = input.keys.contains(key)
-        input.set(key, down: down)
-        held = input.keys
-        if down && !wasDown { engine?.writeUART([key.rawValue]) }
-    }
-    func move(x: Double, y: Double) {
-        let old = input.keys
-        input.move(x: x, y: y)
-        held = input.keys
-        let added = input.keys.subtracting(old).map { $0.rawValue }.sorted()
+    func updateControls(_ state: KodeckControlState) {
+        if thumb != state.thumb { thumb = state.thumb }
+        let keys = state.keys
+        guard keys != input.keys else { return }
+        let added = keys.subtracting(input.keys).map { $0.rawValue }.sorted()
+        for key in input.keys.subtracting(keys) { input.set(key, down: false) }
+        for key in keys.subtracting(input.keys) { input.set(key, down: true) }
+        held = keys
         if !added.isEmpty { engine?.writeUART(added) }
     }
+
+    func activateButton(_ key: KodeckKey) {
+        // VoiceOver activation sends one pulse without releasing other held controls.
+        engine?.writeUART([key.rawValue])
+    }
+
     func pulse() {
         if let frame = engine?.takeFrame() { draw(frame) }
         let bytes = input.pulse
         if !bytes.isEmpty { engine?.writeUART(bytes) }
     }
-    func clear() { input.cancel(); held = [] }
+    func clear() { input.cancel(); held = []; thumb = .zero }
     func active(_ on: Bool) {
         if on { engine?.resume() }
         else { clear(); engine?.pause() }
@@ -87,104 +94,187 @@ struct ConsoleView: View {
 
     var body: some View {
         GeometryReader { frame in
-            let side = min(138, max(100, frame.size.width * 0.205))
-            VStack(spacing: 8) {
-                HStack {
-                    key(.shoulderL, "L", width: 52)
-                    Spacer()
-                    Text("ARCLET  /  KODECK").font(.system(.caption, design: .monospaced).weight(.bold))
-                        .foregroundColor(mint)
-                    Spacer()
-                    key(.shoulderR, "R", width: 52)
-                }
-                HStack(spacing: 10) {
-                    stick.frame(width: side, height: side)
-                    screen
-                    diamond.frame(width: side, height: side)
-                }.frame(maxHeight: .infinity)
-                key(.home, "HOME", width: 78)
+            let layout = KodeckControlLayout(size: frame.size)
+            ZStack(alignment: .topLeading) {
+                Text("ARCLET  /  KODECK").font(.system(.caption, design: .monospaced).weight(.bold))
+                    .foregroundColor(mint).position(x: frame.size.width / 2, y: 29)
+                screen.frame(width: layout.screen.width, height: layout.screen.height)
+                    .position(x: layout.screen.midX, y: layout.screen.midY)
+                artwork(layout).accessibilityHidden(true).allowsHitTesting(false)
+                KodeckTouchSurface(layout: layout, enabled: phase == .active,
+                                   update: panel.updateControls, activate: panel.activateButton)
+                    .frame(width: frame.size.width, height: frame.size.height)
             }
-            .padding(.horizontal, 12).padding(.vertical, 7)
         }
         .background(Color(red: 0.06, green: 0.09, blue: 0.12).ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .onAppear { panel.startEmbeddedGuest(); panel.active(phase == .active) }
+        .task(id: phase) {
+            panel.startEmbeddedGuest()
+            panel.active(phase == .active)
+        }
         .onReceive(tick) { _ in if phase == .active { panel.pulse() } }
-        .onChange(of: phase) { panel.active($0 == .active) }
         .onDisappear { panel.active(false) }
     }
 
     private var screen: some View {
-        GeometryReader { g in
-            let width = min(g.size.width, g.size.height * 4 / 3)
-            ZStack {
-                RoundedRectangle(cornerRadius: 8).fill(Color.black)
-                if let image = panel.image {
-                    Image(decorative: image, scale: 1).resizable().interpolation(.none)
-                } else {
-                    Text(panel.status).font(.system(.caption2, design: .monospaced))
-                        .multilineTextAlignment(.center).foregroundColor(.secondary).padding(5)
-                }
-            }.frame(width: width, height: width * 3 / 4)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .position(x: g.size.width / 2, y: g.size.height / 2)
-        }.accessibilityLabel("Kodeck display")
+        ZStack {
+            RoundedRectangle(cornerRadius: 8).fill(Color.black)
+            if let image = panel.image {
+                Image(decorative: image, scale: 1).resizable().interpolation(.none)
+            } else {
+                Text(panel.status).font(.system(.caption2, design: .monospaced))
+                    .multilineTextAlignment(.center).foregroundColor(.secondary).padding(5)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8)).accessibilityLabel("Kodeck display")
     }
-    private var stick: some View {
-        GeometryReader { g in
-            let center = g.size.width / 2
-            let active = panel.held.contains(.stickLeft) || panel.held.contains(.stickRight)
-                || panel.held.contains(.stickUp) || panel.held.contains(.stickDown)
+
+    private func artwork(_ layout: KodeckControlLayout) -> some View {
+        ZStack {
             ZStack {
                 Circle().fill(Color.white.opacity(0.06))
                 Circle().strokeBorder(mint.opacity(0.36), lineWidth: 1)
-                Circle().fill(active ? mint.opacity(0.55) : Color.white.opacity(0.18))
-                    .frame(width: 40, height: 40)
-                    .offset(x: panel.held.contains(.stickLeft) ? -20 : (panel.held.contains(.stickRight) ? 20 : 0),
-                            y: panel.held.contains(.stickUp) ? -20 : (panel.held.contains(.stickDown) ? 20 : 0))
-            }.contentShape(Circle()).gesture(DragGesture(minimumDistance: 0)
-                .onChanged { panel.move(x: ($0.location.x - center) / center,
-                                         y: ($0.location.y - center) / center) }
-                .onEnded { _ in panel.move(x: 0, y: 0) })
-        }.accessibilityLabel("Left stick")
-    }
-    private var diamond: some View {
-        GeometryReader { g in
-            let half = g.size.width / 2
-            let d = g.size.width * 0.29
-            key(.y, "Y", width: d).position(x: half, y: half - d)
-            key(.x, "X", width: d).position(x: half - d, y: half)
-            key(.b, "B", width: d).position(x: half + d, y: half)
-            key(.a, "A", width: d).position(x: half, y: half + d)
+                Circle().fill(panel.thumb != .zero ? mint.opacity(0.55) : Color.white.opacity(0.18))
+                    .frame(width: layout.thumbDiameter, height: layout.thumbDiameter)
+                    .offset(x: panel.thumb.x * layout.stickTravel, y: panel.thumb.y * layout.stickTravel)
+            }
+            .frame(width: layout.stick.width, height: layout.stick.height)
+            .position(x: layout.stick.midX, y: layout.stick.midY)
+            ForEach(KodeckControlLayout.buttons.indices, id: \.self) { i in
+                let (key, label) = KodeckControlLayout.buttons[i]
+                let center = layout.center(of: key)
+                let wide = key == .home || key == .shoulderL || key == .shoulderR
+                let diameter = max(34, min(42, layout.diamond.width * 0.29))
+                keyFace(key, label, width: wide ? (key == .home ? 78 : 56) : diameter,
+                        height: wide ? 32 : diameter)
+                    .position(x: center.x, y: center.y)
+            }
         }
     }
-    private func key(_ key: KodeckKey, _ label: String, width: CGFloat) -> some View {
+
+    private func keyFace(_ key: KodeckKey, _ label: String, width: CGFloat, height: CGFloat) -> some View {
         Text(label).font(.system(.footnote, design: .monospaced).weight(.bold))
-            .frame(width: width, height: width > 45 ? 27 : width)
+            .frame(width: width, height: height)
             .foregroundColor(panel.held.contains(key) ? .black : mint)
             .background(Capsule().fill(panel.held.contains(key) ? mint : Color.white.opacity(0.1)))
             .overlay(Capsule().strokeBorder(mint.opacity(0.32), lineWidth: 1))
-            .contentShape(Capsule())
-            .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { _ in panel.set(key, down: true) }
-                .onEnded { _ in panel.set(key, down: false) })
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction {
-                panel.set(key, down: true)
-                panel.set(key, down: false)
-            }
     }
+}
+
+/// A single native touch surface provides independent touch lifetimes (including
+/// cancellation), without SwiftUI drag recognizers competing across buttons.
+@MainActor private struct KodeckTouchSurface: UIViewRepresentable {
+    let layout: KodeckControlLayout
+    let enabled: Bool
+    let update: (KodeckControlState) -> Void
+    let activate: (KodeckKey) -> Void
+
+    func makeUIView(context: Context) -> KodeckTouchView { KodeckTouchView(frame: .zero) }
+    func updateUIView(_ uiView: KodeckTouchView, context: Context) {
+        uiView.configure(layout: layout, enabled: enabled, update: update, activate: activate)
+    }
+}
+
+@MainActor private final class KodeckTouchView: UIView {
+    private var layout: KodeckControlLayout?
+    private var enabled = false
+    private var tracker = KodeckControlTracker<ObjectIdentifier>()
+    private var updateControls: ((KodeckControlState) -> Void)?
+    private var activateButton: ((KodeckKey) -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isMultipleTouchEnabled = true
+        isAccessibilityElement = false
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func configure(layout: KodeckControlLayout, enabled: Bool,
+                   update: @escaping (KodeckControlState) -> Void, activate: @escaping (KodeckKey) -> Void) {
+        updateControls = update
+        activateButton = activate
+        guard self.layout != layout || self.enabled != enabled else { return }
+        self.layout = layout
+        self.enabled = enabled
+        isUserInteractionEnabled = enabled
+        tracker.reset()
+        accessibilityElements = enabled ? KodeckControlLayout.buttons.map { key, label in
+            let element = ButtonAccessibilityElement(accessibilityContainer: self)
+            element.accessibilityLabel = key == .home ? "Home" : label
+            element.accessibilityTraits = .button
+            element.accessibilityFrameInContainerSpace = layout.rect(for: key, width: 44, height: 44)
+            element.activate = { [weak self] in
+                guard let self = self, self.enabled, let activate = self.activateButton else { return false }
+                activate(key)
+                return true
+            }
+            return element
+        } : []
+        // A geometry change can end a hold; don't publish while SwiftUI updates this view.
+        DispatchQueue.main.async { [weak self] in self?.publish() }
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        enabled && layout?.hit(point) != nil
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard enabled, let layout = layout else { return }
+        for touch in touches { tracker.begin(ObjectIdentifier(touch), at: touch.location(in: self), in: layout) }
+        publish()
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard enabled, let layout = layout else { return }
+        for touch in touches { tracker.move(ObjectIdentifier(touch), to: touch.location(in: self), in: layout) }
+        publish()
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { release(touches) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { release(touches) }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            tracker.reset()
+            DispatchQueue.main.async { [weak self] in self?.publish() }
+        }
+    }
+
+    private func release(_ touches: Set<UITouch>) {
+        for touch in touches { tracker.end(ObjectIdentifier(touch)) }
+        publish()
+    }
+
+    private func publish() { updateControls?(tracker.state) }
+}
+
+@MainActor private final class ButtonAccessibilityElement: UIAccessibilityElement {
+    var activate: (() -> Bool)?
+    override func accessibilityActivate() -> Bool { activate?() ?? false }
 }
 
 #if canImport(ArcletQemu)
 private final class FrameMailbox: @unchecked Sendable {
     private let lock = NSLock()
     private var frame: Data?
+    private var sawVisibleFrame = false
+    var hasVisibleFrame: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return sawVisibleFrame
+    }
     func offer(_ bytes: UnsafePointer<UInt8>, count: Int) {
         guard count == KodeckVideo.width * KodeckVideo.height * 2 else { return }
         let copy = Data(bytes: bytes, count: count)
         lock.lock()
-        frame = copy
+        if sawVisibleFrame || copy.contains(where: { $0 != 0 }) {
+            sawVisibleFrame = true
+            frame = copy
+        }
         lock.unlock()
     }
     func take() -> Data? {
@@ -205,11 +295,78 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
 @MainActor private final class EmbeddedKodeckEngine: KodeckEngine {
     static let shared = EmbeddedKodeckEngine()
     private let mailbox = FrameMailbox()
+    private enum BootPhase: String {
+        case local = "Preparing local flash and eFuse"
+        case checkROM = "Checking the ESP32-S3 boot ROM"
+        case downloadROM = "Downloading the ESP32-S3 boot ROM"
+        case verifyROM = "Verifying the ESP32-S3 boot ROM"
+    }
     private var started = false
+    private var startupFinished = false
+    private var bootPhase = BootPhase.local
+    private var guestDispatchedAt: UInt64?
+    private var startupWatchdog: Task<Void, Never>?
+    var onStatus: ((String) -> Void)?
     var onFrame: ((Data) -> Void)?
     var onFailure: ((String) -> Void)?
 
-    func takeFrame() -> Data? { mailbox.take() }
+    func takeFrame() -> Data? {
+        let frame = mailbox.take()
+        if frame != nil {
+            startupFinished = true
+            startupWatchdog?.cancel()
+            startupWatchdog = nil
+        }
+        return frame
+    }
+
+    private func stage(_ phase: BootPhase) {
+        guard !startupFinished, guestDispatchedAt == nil else { return }
+        bootPhase = phase
+        onStatus?(phase.rawValue)
+    }
+
+    private func failed(_ message: String) {
+        startupFinished = true
+        startupWatchdog?.cancel()
+        startupWatchdog = nil
+        onFailure?(message)
+    }
+
+    private func watchStartup(from start: UInt64) {
+        let box = mailbox
+        startupWatchdog = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                catch { return }
+                guard let self, !self.startupFinished else { return }
+                if box.hasVisibleFrame {
+                    if let frame = self.takeFrame() { self.onFrame?(frame) }
+                    return
+                }
+                let now = DispatchTime.now().uptimeNanoseconds
+                if let guestStart = self.guestDispatchedAt {
+                    let elapsed = (now - guestStart) / 1_000_000_000
+                    let step: String
+                    switch arclet_qemu_boot_stage() {
+                    case 1: step = "Initializing QEMU"
+                    case 2: step = "Waiting for QEMU's first timer callback"
+                    case 3: step = "Waiting for the guest to resume"
+                    case 4: step = "Waiting for the first visible frame"
+                    default: step = "Starting the emulator thread"
+                    }
+                    self.onStatus?(elapsed >= 45
+                        ? "Startup stalled: \(step) (\(elapsed)s). Reopen to retry."
+                        : "\(step) (\(elapsed)s)")
+                } else {
+                    let elapsed = (now - start) / 1_000_000_000
+                    self.onStatus?(elapsed >= 75
+                        ? "Startup stalled: \(self.bootPhase.rawValue) (\(elapsed)s). Reopen to retry."
+                        : "\(self.bootPhase.rawValue) (\(elapsed)s)")
+                }
+            }
+        }
+    }
     func writeUART(_ bytes: [UInt8]) {
         guard started else { return }
         bytes.withUnsafeBufferPointer { _ = arclet_qemu_uart($0.baseAddress, $0.count) }
@@ -219,11 +376,19 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
         arclet_qemu_pause(0)
         guard !started else { return }
         started = true
+        stage(.local)
+        watchStartup(from: DispatchTime.now().uptimeNanoseconds)
         let box = mailbox
         let queue = DispatchQueue(label: "io.arclet.guest", qos: .userInitiated)
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let arguments = try await Self.guestArguments()
+                let arguments = try await Self.guestArguments { [weak self] phase in
+                    DispatchQueue.main.async { self?.stage(phase) }
+                }
+                await MainActor.run {
+                    self?.guestDispatchedAt = DispatchTime.now().uptimeNanoseconds
+                    self?.onStatus?("Starting the emulator thread")
+                }
                 queue.async { [weak self] in
                     let message: String
                     do {
@@ -232,11 +397,14 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
                     } catch {
                         message = "Could not start Arclet: \(error.localizedDescription). Reopen to retry."
                     }
-                    DispatchQueue.main.async { self?.onFailure?(message) }
+                    DispatchQueue.main.async { self?.failed(message) }
                 }
             } catch {
-                let message = "Could not start Arclet: \(error.localizedDescription). Reopen to retry."
-                DispatchQueue.main.async { self?.onFailure?(message) }
+                let reason = error as NSError
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.failed("\(self.bootPhase.rawValue) failed (\(reason.domain) \(reason.code)): \(reason.localizedDescription). Reopen to retry.")
+                }
             }
         }
     }
@@ -259,7 +427,8 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
         }
     }
 
-    nonisolated private static func preparedROM(in directory: URL) async throws -> URL {
+    nonisolated private static func preparedROM(in directory: URL, progress: @Sendable (BootPhase) -> Void) async throws -> URL {
+        progress(.checkROM)
         let size = 393_216
         let digest = "b5c7090cc22efce51c1323cef31ca96fcd673a5b1d1b1017e219d393f2659913"
         let name = "esp32s3_rev0_rom"
@@ -280,6 +449,7 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
         let cached = directory.appendingPathComponent(name).appendingPathExtension("bin")
         if (try? verifiedFile(cached)) == true { return cached }
 
+        progress(.downloadROM)
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 60
@@ -297,12 +467,13 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
             guard bytes.count < size else { throw CocoaError(.fileReadCorruptFile) }
             bytes.append(byte)
         }
+        progress(.verifyROM)
         guard valid(bytes) else { throw CocoaError(.fileReadCorruptFile) }
         try bytes.write(to: cached, options: .atomic)
         return cached
     }
 
-    nonisolated private static func guestArguments() async throws -> [String] {
+    nonisolated private static func guestArguments(progress: @Sendable (BootPhase) -> Void) async throws -> [String] {
         let fm = FileManager.default
         let base = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
                               appropriateFor: nil, create: true).appendingPathComponent("Kodeck", isDirectory: true)
@@ -328,7 +499,7 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
             bytes[64] = 1 // Studio S3 ADC calibration fixture, not a physical device identity.
             try bytes.write(to: efuse, options: .atomic)
         }
-        let rom = try await preparedROM(in: base)
+        let rom = try await preparedROM(in: base, progress: progress)
         func escaped(_ url: URL) -> String { url.path.replacingOccurrences(of: ",", with: ",,") }
         return ["arclet-qemu", "-L", rom.deletingLastPathComponent().path,
                 "-M", "esp32s3", "-m", "8M",

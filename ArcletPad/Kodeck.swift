@@ -30,3 +30,117 @@ struct KodeckInput {
     mutating func cancel() { keys.removeAll() }
     var pulse: [UInt8] { keys.map { $0.rawValue }.sorted() }
 }
+
+enum KodeckControl: Equatable {
+    case key(KodeckKey)
+    case stick
+}
+
+/// The same geometry places the drawn pad and routes touches in safe-area points.
+struct KodeckControlLayout: Equatable {
+    let size: CGSize
+    let stick: CGRect
+    let diamond: CGRect
+    let screen: CGRect
+    let thumbDiameter: CGFloat = 38
+
+    static let buttons: [(KodeckKey, String)] = [
+        (.shoulderL, "L"), (.shoulderR, "R"), (.y, "Y"), (.x, "X"),
+        (.b, "B"), (.a, "A"), (.home, "HOME")
+    ]
+
+    init(size: CGSize) {
+        self.size = size
+        let side = max(1, min(148, size.width * 0.215, size.height - 116))
+        let y = (size.height - side) / 2
+        stick = CGRect(x: 12, y: y, width: side, height: side)
+        diamond = CGRect(x: size.width - 12 - side, y: y, width: side, height: side)
+        let displayWidth = max(0, min(diamond.minX - stick.maxX - 20, (size.height - 116) * 4 / 3))
+        screen = CGRect(x: (size.width - displayWidth) / 2, y: (size.height - displayWidth * 3 / 4) / 2,
+                        width: displayWidth, height: displayWidth * 3 / 4)
+    }
+
+    var stickTravel: CGFloat { max(1, (stick.width - thumbDiameter) / 2) }
+
+    func center(of key: KodeckKey) -> CGPoint {
+        let middle = CGPoint(x: diamond.midX, y: diamond.midY)
+        let spacing = diamond.width * 0.29
+        switch key {
+        case .shoulderL: return CGPoint(x: 48, y: 29)
+        case .shoulderR: return CGPoint(x: size.width - 48, y: 29)
+        case .home: return CGPoint(x: size.width / 2, y: size.height - 29)
+        case .x: return CGPoint(x: middle.x - spacing, y: middle.y)
+        case .b: return CGPoint(x: middle.x + spacing, y: middle.y)
+        case .y: return CGPoint(x: middle.x, y: middle.y - spacing)
+        case .a: return CGPoint(x: middle.x, y: middle.y + spacing)
+        default: preconditionFailure("Not a panel button: \(key)")
+        }
+    }
+
+    func rect(for key: KodeckKey, width: CGFloat, height: CGFloat) -> CGRect {
+        let point = center(of: key)
+        return CGRect(x: point.x - width / 2, y: point.y - height / 2, width: width, height: height)
+    }
+
+    func hit(_ point: CGPoint) -> KodeckControl? {
+        for key in [KodeckKey.shoulderL, .shoulderR, .home] {
+            if rect(for: key, width: key == .home ? 100 : 72, height: 48).contains(point) { return .key(key) }
+        }
+        if diamond.contains(point) {
+            // Closest cardinal button by angle; wedges partition the entire pad with no overlapping hits.
+            let x = point.x - diamond.midX, y = point.y - diamond.midY
+            if abs(x) > abs(y) { return .key(x < 0 ? .x : .b) }
+            return .key(y < 0 ? .y : .a)
+        }
+        guard stick.contains(point),
+              hypot(point.x - stick.midX, point.y - stick.midY) <= stick.width / 2 else { return nil }
+        return .stick
+    }
+
+    func stickVector(at point: CGPoint) -> CGPoint {
+        let x = (point.x - stick.midX) / stickTravel, y = (point.y - stick.midY) / stickTravel
+        let scale = max(1, hypot(x, y))
+        return CGPoint(x: x / scale, y: y / scale)
+    }
+}
+
+struct KodeckControlState: Equatable {
+    var buttons: Set<KodeckKey> = []
+    var thumb: CGPoint = .zero
+
+    var keys: Set<KodeckKey> {
+        buttons.union(KodeckKey.stick(x: Double(thumb.x), y: Double(thumb.y)))
+    }
+}
+
+/// A touch owns its starting button until lift/cancel, even if it drifts.
+struct KodeckControlTracker<TouchID: Hashable> {
+    private var owners: [TouchID: KodeckControl] = [:]
+    private var thumb: CGPoint = .zero
+
+    var state: KodeckControlState {
+        KodeckControlState(buttons: Set(owners.values.compactMap {
+            if case let .key(key) = $0 { return key }
+            return nil
+        }), thumb: thumb)
+    }
+
+    mutating func begin(_ id: TouchID, at point: CGPoint, in layout: KodeckControlLayout) {
+        guard owners[id] == nil, let control = layout.hit(point) else { return }
+        if control == .stick {
+            guard !owners.values.contains(.stick) else { return }
+            thumb = layout.stickVector(at: point)
+        }
+        owners[id] = control
+    }
+
+    mutating func move(_ id: TouchID, to point: CGPoint, in layout: KodeckControlLayout) {
+        if owners[id] == .stick { thumb = layout.stickVector(at: point) }
+    }
+
+    mutating func end(_ id: TouchID) {
+        if owners.removeValue(forKey: id) == .stick { thumb = .zero }
+    }
+
+    mutating func reset() { owners.removeAll(); thumb = .zero }
+}
