@@ -3,18 +3,27 @@ name: iOS ARM64 emulator-core compile probe
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, ios-studio-s3-guest]
     paths:
       - '.github/workflows/ios-core-probe.yml'
       - 'ArcletPad/**'
       - 'ArcletPad.xcodeproj/**'
+      - 'tools/*studio-factory.py'
 
 permissions:
   contents: read
   actions: read
 
 jobs:
+  factory-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 tools/test-studio-factory.py
   cross-compile:
+    needs: factory-contract
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -37,7 +46,12 @@ jobs:
         run: |
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
-          brew install ninja pkgconf
+          brew install ninja pkgconf openssl@3
+      - name: Verify the current Studio S3 release factory
+        working-directory: arclet-ios-source
+        run: |
+          python3 tools/stage-studio-factory.py --openssl "$(brew --prefix openssl@3)/bin/openssl" \
+            --output "$RUNNER_TEMP/studio-s3-factory.bin"
       - name: Stage pinned iOS dependencies for the compile probe
         env:
           GH_TOKEN: ${{ github.token }}
@@ -633,19 +647,9 @@ jobs:
           grep -Eq 'platform[[:space:]]+IOS' "$BUILD/app-platform.txt"
           grep -Eq 'minos[[:space:]]+15\.0' "$BUILD/app-platform.txt"
           ditto "$FRAMEWORKS" "$APP/Frameworks"
-          curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" \
-            -H 'Accept: application/vnd.github+json' \
-            https://api.github.com/repos/ostapyrih/Arclet-iOS/actions/artifacts/17324425759/zip \
-            -o "$BUILD/kodeck-release.zip"
-          mkdir -p "$BUILD/kodeck-fixture"
-          unzip -q "$BUILD/kodeck-release.zip" -d "$BUILD/kodeck-fixture"
-          SEED=$(find "$BUILD/kodeck-fixture" -type f -name firmware.factory.bin -print)
-          test -f "$SEED"
-          SIZE=$(stat -f %z "$SEED")
-          test "$SIZE" -gt 0 && test "$SIZE" -le 16777216
-          cp "$SEED" "$APP/kodeck-factory.bin"
-          test -s "$APP/kodeck-factory.bin"
-          echo "iOS 15 test app includes Kodeck firmware and the embedded runtime frameworks."
+          cp "$RUNNER_TEMP/studio-s3-factory.bin" "$APP/studio-s3-factory.bin"
+          test -s "$APP/studio-s3-factory.bin"
+          echo "iOS 15 test app includes the signed release channel Studio S3 factory and embedded runtime frameworks."
       - name: Package and verify unsigned iPhoneOS IPA
         run: |
           set -euo pipefail
@@ -669,8 +673,8 @@ jobs:
           find "$PACKED/Frameworks" -maxdepth 1 -name 'libgcrypt*.framework' -print | grep libgcrypt
           find "$PACKED/Frameworks" -maxdepth 1 -name 'libgpg_error*.framework' -print | grep libgpg_error
           diff -qr "$APP/Frameworks" "$PACKED/Frameworks"
-          test -s "$PACKED/kodeck-factory.bin"
-          cmp "$APP/kodeck-factory.bin" "$PACKED/kodeck-factory.bin"
+          test -s "$PACKED/studio-s3-factory.bin"
+          cmp "$APP/studio-s3-factory.bin" "$PACKED/studio-s3-factory.bin"
           echo 'Unsigned iPhoneOS IPA: ordinary iOS installation requires signing and provisioning.'
       - name: Upload unsigned IPA to the private Actions run
         uses: actions/upload-artifact@v4
