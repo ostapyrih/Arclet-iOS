@@ -32,6 +32,7 @@ static const ArcletNetDiagPair arclet_netdiag_pairs[] = {
     { "boot", "link_ready" }, { "boot", "link_failed" },
     { "time", "sntp_start" }, { "time", "sntp_wait" },
     { "time", "sntp_ready" }, { "time", "sntp_timeout" },
+    { "worker", "store_queued" }, { "worker", "update_queued" },
     { "worker", "store_start" }, { "worker", "store_end" },
     { "worker", "update_start" }, { "worker", "update_end" },
     ARCLET_HTTP_STAGES("http"), { "http", "redirect" },
