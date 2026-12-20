@@ -1,0 +1,490 @@
+--- a/os/hal/net.h
++++ b/os/hal/net.h
+@@ -62,11 +62,13 @@
+ // Fetch two resources on the same origin in order, reusing the connection where possible.
+ GetPairStatus httpGetPair(const GetRequest &first, const GetRequest &second);
+ 
+-// Arclet Network: postJson, postStream and apiGet share one client. Its TLS session lets a
++// Arclet Network: postJson and postStream share one client. Its TLS session lets a
+ // new connection skip the key exchange and the certificate chain, and its connection stays
+ // open while requests follow each other. Only the network task calls these.
+ int postJson(const char *url, const std::string &body, std::string &response, size_t responseLimit = 0);
+-int apiGet(const char *url, Sink sink, void *ctx);  // a short GET, the status probe
++// Only the unauthenticated readiness probe and automatic update manifests are preemptible.
++constexpr int kYieldToForeground = -100;
++int backgroundGet(const char *url, Sink sink, void *ctx, bool (*preempt)(), bool follow);
+ void apiRelease();  // closes the connection and keeps the session; stop() calls it
+ 
+ // Authenticated POST with a pull reader for packages too large for RAM.
+--- a/os/kernel/arclet_network.h
++++ b/os/kernel/arclet_network.h
+@@ -17,10 +17,8 @@
+   void disconnect() { available = last_ready = checked = false; interval = 5000; }
+   void suspend() { available = false; }
+   void resume(uint32_t now) { available = last_ready && now - last < interval; }
+-  bool poll(uint32_t now) {
++  bool poll(uint32_t now, bool (*preempt)()) {
+     if (checked && now - last < interval) return false;
+-    last = now;
+-    checked = true;
+     std::string_view reply = R"({"protocol":1,"ready":true})";
+     auto sink = [](void *ctx, const uint8_t *bytes, size_t n) {
+       auto &rest = *static_cast<std::string_view *>(ctx);
+@@ -28,7 +26,10 @@
+       rest.remove_prefix(n);
+       return true;
+     };
+-    int code = hal::net::apiGet(ARCLET_NETWORK_URL "/api/v1/status", sink, &reply);
++    int code = hal::net::backgroundGet(ARCLET_NETWORK_URL "/api/v1/status", sink, &reply, preempt, false);
++    if (code == hal::net::kYieldToForeground) return false; // no stale failure/backoff
++    last = now;
++    checked = true;
+     available = last_ready = code == 200 && reply.empty();
+     interval = last_ready ? 60000 : interval >= 60000 ? 120000 : interval * 2;
+     return true;
+--- a/os/kernel/network.cpp
++++ b/os/kernel/network.cpp
+@@ -165,6 +165,13 @@
+   });
+ }
+ 
++// Called from the sole network worker at background I/O boundaries. The UI
++// never manipulates a transport handle. Scope/seat handoff keeps precedence.
++bool storePendingLocked() {
++  return g_want_store || !g_want_game.empty() || !g_detail_request.empty() || !g_remote_request.empty();
++}
++bool backgroundMustYield();
++
+ // ---- downloads
+ 
+ struct Buffer {
+@@ -217,19 +224,45 @@
+   return hex;
+ }
+ 
+-void doCheck() {
+-  edit([](Status &s) {
++void doCheck(bool background = false) {
++  // A manual check may wait for SNTP; automatic work must not hold Store
++  // if the clock became invalid between background admission and this call.
++  if (background && !hal::net::timeValid()) { g_initial_sync = InitialSync::Update; return; }
++  Update previous = Update::Idle;
++  std::string previousError;
++  edit([&](Status &s) {
++    previous = s.update;
++    if (background) previousError.swap(s.error);
+     s.update = Update::Checking;
+     s.error.clear();
+   });
++  const bool was_ok = g_release_ok;
+   g_release_ok = false;
++  auto get = [&](const std::string &path, Buffer &out) {
++    if (!background) return hal::net::httpGet(path.c_str(), toBuffer, &out);
++    int status = hal::net::backgroundGet(path.c_str(), toBuffer, &out, backgroundMustYield, true);
++    if (status == hal::net::kYieldToForeground) {
++      // Read-only auto check, not an initiated firmware install. Retry later
++      // from byte zero; no partial manifest or signature can be accepted.
++      g_release_ok = was_ok;
++      g_initial_sync = InitialSync::Update;
++      Locked lock;
++      if (!g_want_check && !g_want_install) {
++        g_st.update = previous;
++        g_st.error.swap(previousError);
++      }
++    }
++    return status;
++  };
+   if (hal::net::state() != hal::net::State::Connected) return fail("no Wi-Fi");
+-  if (!waitForTime()) return fail("no network time (SNTP)");
++  if (!background && !waitForTime()) return fail("no network time (SNTP)");
+   const std::string url = updateUrl();
+   Buffer manifest, sig;
+-  int st = hal::net::httpGet(url.c_str(), toBuffer, &manifest);
++  int st = get(url, manifest);
++  if (st == hal::net::kYieldToForeground) return;
+   if (st != 200) return fail("manifest download: " + std::to_string(st));
+-  st = hal::net::httpGet((url + ".sig").c_str(), toBuffer, &sig);
++  st = get(url + ".sig", sig);
++  if (st == hal::net::kYieldToForeground) return;
+   if (st != 200) return fail("signature download: " + std::to_string(st));
+   const std::vector<uint8_t> sigv(sig.data.begin(), sig.data.end());
+   const update::Check c = update::checkManifest(manifest.data, sigv, url, ARCLET_BOARD_ID, ARCLET_PARTITIONS,
+@@ -572,6 +605,12 @@
+   bool valid(uint64_t now) const { return proof.slot>=0 && proof.game[0] && (!proof.deadlineUs || now<proof.deadlineUs); }
+   void revoke() { ++epoch; proof={}; command={}; result={}; state=IdState::Idle; renewAt=seatUntil=0; }
+ } lane;
++bool backgroundMustYield() {
++  Locked l;
++  return g_paused || storePendingLocked() || g_want_scan || g_want_join || g_want_forget ||
++         g_want_check || g_want_install || idState == IdState::Queued ||
++         syncState == IdState::Queued || database.scopedOnly() || lane.privateOnly;
++}
+ bool stepGameService() {
+   struct Work { cloud_database::Scope scope; gs::Command command; uint32_t epoch, seatGeneration; uint64_t until; } w;
+   auto now=hal::micros64();
+@@ -687,7 +726,7 @@
+       // The game's scoped data worker and normal interactive Sessions controls
+       // still run; opportunistic launcher work can resume after the game.
+       seat = true;
+-    } else if (syncState == IdState::Queued) {
++    } else if (syncState == IdState::Queued && !storePendingLocked()) {
+       syncState = IdState::Busy;
+       syncJob = true;
+     }
+@@ -917,13 +956,13 @@
+   }
+   if (!want_game.empty()) doInstallGame(want_game);
+   if (want_install) doInstall();
+-  if (want_install || want_check || want_store || !want_game.empty() ||
++  if (want_install || want_check || want_store || !want_game.empty() || !want_detail.empty() || !want_remote.empty() ||
+       ns != hal::net::State::Connected || !hal::net::timeValid()) return;
+   bool auto_check;
+   {
+     // A Store request may have arrived while this iteration handled Wi-Fi.
+     Locked l;
+-    if (g_paused || g_want_store || g_want_check || !g_want_game.empty() || g_want_install) return;
++    if (g_paused || storePendingLocked() || g_want_check || g_want_install) return;
+     auto_check = g_initial_sync == InitialSync::Update;
+     if (auto_check) g_initial_sync = InitialSync::Done;
+   }
+@@ -931,9 +970,9 @@
+     noteInstallBlock(InstallBlock::Update);
+     const uint32_t began = netdiag::start();
+     netdiag::event("worker", "update_start", 0);
+-    doCheck();
++    doCheck(true);
+     netdiag::end("worker", "update_end", began);
+-  } else service.poll(hal::millis());
++  } else service.poll(hal::millis(), backgroundMustYield);
+ }
+ 
+ void task(void *) {
+--- a/os/port/esp32/firmware/CMakeLists.txt
++++ b/os/port/esp32/firmware/CMakeLists.txt
+@@ -18,7 +18,8 @@
+   INCLUDE_DIRS "${ROOT}" "${ROOT}/os" "${ROOT}/build/toolchain/sdk/engine/include" "${ROOT}/build/toolchain/sdk/sdk/include" "${ROOT}/build/generated"
+   REQUIRES fatfs esp_driver_sdspi sdmmc esp_wifi esp_eth esp_netif esp_event esp_http_client esp-tls mbedtls nvs_flash app_update esp_partition
+            spi_flash esp_timer esp_driver_gpio esp_driver_uart esp_driver_i2c esp_driver_spi esp_driver_ledc
+-           esp_driver_i2s esp_adc esp_lcd lwip esp_system heap freertos bt)
++           esp_driver_i2s esp_adc esp_lcd lwip esp_system heap freertos bt
++  PRIV_REQUIRES http_parser)
+ if(CONFIG_SOC_DAC_SUPPORTED)
+   idf_component_optional_requires(PRIVATE esp_driver_dac)
+ endif()
+--- a/os/port/esp32/net.cpp
++++ b/os/port/esp32/net.cpp
+@@ -641,34 +641,6 @@
+   }
+ }
+ 
+-int apiGet(const char *url, Sink sink, void *ctx) {
+-  for (int attempt = 0;; ++attempt) {
+-    bool reused = false;
+-    auto c = api::begin(url, HTTP_METHOD_GET, 6000, reused, nullptr);
+-    if (!c) return -1;
+-    int status = -3;
+-    bool answered = false;
+-    if (api::open(c, 0, reused) && readHeaders("api", c) >= 0) {
+-      answered = true;
+-      status = esp_http_client_get_status_code(c);
+-      const uint32_t body_started = netdiag::start();
+-      netdiag::event("api", "body_start", 0);
+-      char buf[128];
+-      for (;;) {
+-        const int n = esp_http_client_read(c, buf, sizeof buf);
+-        if (n < 0) { status = -4; break; }
+-        if (n == 0) break;
+-        if (status == 200 && !sink(ctx, reinterpret_cast<uint8_t *>(buf), size_t(n))) { status = -6; break; }
+-      }
+-      netdiag::end("api", "body_end", body_started, status);
+-      const auto m = hal::memInfo();
+-      hal::log("[network] TLS free=%u largest=%u\n", unsigned(m.data_free), unsigned(m.data_largest));
+-    }
+-    api::done(c, answered && status == 200, answered);
+-    if (answered || !reused || attempt) return status;
+-  }
+-}
+-
+ int postJson(const char *url, const std::string &body, std::string &response, size_t responseLimit) {
+   return post(url, body, &response, nullptr, nullptr, responseLimit);
+ }
+--- /dev/null
++++ b/os/port/esp32/background_get.cpp
+@@ -0,0 +1,277 @@
++// Low-priority, read-only HTTP requests on the existing network task. The UI only
++// posts work; the owner of the socket performs all cancellation and cleanup.
++#include <atomic>
++#include <algorithm>
++#include <memory>
++#include <string>
++#include <strings.h>
++#include <esp_crt_bundle.h>
++#include <cerrno>
++#include <cstring>
++#include <new>
++#include <lwip/sockets.h>
++#include <mbedtls/net_sockets.h>
++#include <mbedtls/ssl.h>
++#include <http_parser.h>
++#include <lwip/dns.h>
++#include <lwip/tcpip.h>
++#include "hal/hal.h"
++#include "hal/net.h"
++
++namespace arclet::hal::net::background {
++constexpr int kSliceMs = 20;
++struct Budget {
++  bool (*preempt)();
++  uint32_t start, total;
++  int stop() const {
++    if (preempt()) return kYieldToForeground;
++    return hal::millis() - start >= total ? -1 : 0;
++  }
++};
++
++// Fixed slots outlive an abandoned DNS request. Only lwIP's existing TCP/IP
++// thread runs raw DNS callbacks; it never runs HTTP or handles a Store request.
++struct Dns {
++  enum State : unsigned { Free, Pending, Complete, Abandoned };
++  std::atomic<unsigned> state{Free};
++  char host[254]{};
++  ip_addr_t address{};
++  bool ok = false;
++};
++inline void found(const char *, const ip_addr_t *ip, void *ctx) {
++  auto &d=*static_cast<Dns*>(ctx);
++  d.ok=ip!=nullptr;
++  if (ip) d.address=*ip;
++  unsigned pending=Dns::Pending;
++  if (!d.state.compare_exchange_strong(pending,Dns::Complete))
++    d.state.store(Dns::Free);  // owner abandoned; no subsequent accesses
++}
++inline void resolveOnTcpip(void *ctx) {
++  auto &d=*static_cast<Dns*>(ctx);
++  if (d.state.load()==Dns::Abandoned) { d.state.store(Dns::Free); return; }
++  ip_addr_t ip{};
++  auto result=dns_gethostbyname(d.host,&ip,found,&d);
++  if (result != ERR_INPROGRESS) found(nullptr,result==ERR_OK ? &ip : nullptr,&d);
++}
++inline int resolve(const std::string &host, ip_addr_t &out, const Budget &budget) {
++  static Dns slots[2];
++  if (host.empty() || host.size()>=sizeof(slots[0].host)) return -1;
++  for (auto &d: slots) {
++    unsigned free=Dns::Free;
++    if (!d.state.compare_exchange_strong(free,Dns::Pending)) continue;
++    memcpy(d.host,host.c_str(),host.size()+1);
++    if (tcpip_try_callback(resolveOnTcpip,&d)!=ERR_OK) { d.state.store(Dns::Free); return -1; }
++    for (;;) {
++      if (auto stop=budget.stop()) {
++        unsigned pending=Dns::Pending;
++        if (!d.state.compare_exchange_strong(pending,Dns::Abandoned)) d.state.store(Dns::Free);
++        return stop;
++      }
++      if (d.state.load()==Dns::Complete) {
++        bool ok=d.ok;
++        if (ok) out=d.address;
++        d.state.store(Dns::Free);
++        return ok ? 0 : -1;
++      }
++      hal::delayMs(10);
++    }
++  }
++  return -1;
++}
++
++struct Reply {
++  Sink sink;
++  void *ctx;
++  std::string location;
++  char header[10]{};
++  size_t headerLen=0;
++  bool value=false, done=false;
++  static Reply &get(http_parser *p) { return *static_cast<Reply*>(p->data); }
++  static int field(http_parser *p,const char *s,size_t n) {
++    auto &r=get(p);
++    if (r.value) { r.headerLen=0; r.value=false; }
++    size_t take=std::min(n,sizeof(r.header)-1-r.headerLen);
++    memcpy(r.header+r.headerLen,s,take);
++    r.headerLen+=take; r.header[r.headerLen]=0;
++    return 0;
++  }
++  static int val(http_parser *p,const char *s,size_t n) {
++    auto &r=get(p);
++    if (p->status_code>=300 && p->status_code<400 && !strcasecmp(r.header,"location")) {
++      if (!r.value && !r.location.empty()) return -1;
++      if (n>4096-r.location.size()) return -1;
++      r.location.append(s,n);
++    }
++    r.value=true;
++    return 0;
++  }
++  static int complete(http_parser *p) {
++    get(p).done=true;
++    http_parser_pause(p,1);
++    return 0;
++  }
++  static int headers(http_parser *p) {
++    // We never consume an error page or a redirect body.
++    if (p->status_code!=200) return complete(p);
++    return 0;
++  }
++  static int body(http_parser *p,const char *s,size_t n) {
++    auto &r=get(p);
++    return r.sink(r.ctx,reinterpret_cast<const uint8_t*>(s),n) ? 0 : -1;
++  }
++};
++inline bool again(ssize_t n,bool https) {
++  return n==MBEDTLS_ERR_SSL_WANT_READ || n==MBEDTLS_ERR_SSL_WANT_WRITE ||
++         (!https && n<0 && (errno==EAGAIN || errno==EWOULDBLOCK));
++}
++
++// Use the pinned IDF mbedTLS library and the same built-in CA bundle as the
++// foreground client. Drive its network BIO on a nonblocking lwIP socket:
++// no synchronous getaddrinfo/connect or waiting for the peer in a handshake.
++struct Socket {
++  mbedtls_net_context net;
++  Socket() { mbedtls_net_init(&net); }
++  ~Socket() { mbedtls_net_free(&net); }
++};
++struct Secure {
++  mbedtls_ssl_context ssl;
++  mbedtls_ssl_config config;
++  Secure() { mbedtls_ssl_init(&ssl); mbedtls_ssl_config_init(&config); }
++  ~Secure() { mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&config); }
++};
++inline int dial(Socket &socket,const ip_addr_t &ip,uint16_t port,const Budget &budget) {
++  sockaddr_storage addr{};
++  socklen_t len;
++  int family;
++#if LWIP_IPV6
++  if (IP_IS_V6(&ip)) {
++    auto &v=*reinterpret_cast<sockaddr_in6*>(&addr);
++    v.sin6_family=AF_INET6; v.sin6_port=htons(port);
++    inet6_addr_from_ip6addr(&v.sin6_addr,ip_2_ip6(&ip));
++    family=AF_INET6; len=sizeof v;
++  } else
++#endif
++  {
++    auto &v=*reinterpret_cast<sockaddr_in*>(&addr);
++    v.sin_family=AF_INET; v.sin_port=htons(port);
++    inet_addr_from_ip4addr(&v.sin_addr,ip_2_ip4(&ip));
++    family=AF_INET; len=sizeof v;
++  }
++  int fd=socket.net.fd=lwip_socket(family,SOCK_STREAM,IPPROTO_TCP);
++  if (fd<0 || fd>=LWIP_SELECT_MAXNFDS || mbedtls_net_set_nonblock(&socket.net)!=0) return -1;
++  if (lwip_connect(fd,reinterpret_cast<sockaddr*>(&addr),len)==0) return 0;
++  if (errno!=EINPROGRESS) return -1;
++  for (;;) {
++    if (int err=budget.stop()) return err;
++    fd_set w,e; FD_ZERO(&w); FD_ZERO(&e); FD_SET(fd,&w); FD_SET(fd,&e);
++    timeval tv{0,kSliceMs*1000};
++    int n=lwip_select(fd+1,nullptr,&w,&e,&tv);
++    if (!n || (n<0 && errno==EINTR)) continue;
++    int err=0; socklen_t size=sizeof err;
++    return n>0 && lwip_getsockopt(fd,SOL_SOCKET,SO_ERROR,&err,&size)==0 && !err ? 0 : -1;
++  }
++}
++inline int fetch(std::string &url, Sink sink,void *ctx,const Budget &budget,bool follow) {
++  http_parser_url parts{};
++  if (url.size()>4096 || url.find_first_of("\r\n\t ")!=url.npos ||
++      http_parser_parse_url(url.c_str(),url.size(),0,&parts)!=0 ||
++      !(parts.field_set&(1u<<UF_HOST)) || parts.field_set&(1u<<UF_USERINFO)) return -1;
++  auto part=[&](unsigned f) {return url.substr(parts.field_data[f].off,parts.field_data[f].len);};
++  const bool https=part(UF_SCHEMA)=="https";
++  if (!https && (!follow || part(UF_SCHEMA)!="http")) return -1;
++  const std::string host=part(UF_HOST);
++  const auto pos=url.find_first_of("/?#",url.find("://")+3);
++  const auto origin=url.substr(0,pos);
++  std::string path=part(UF_PATH);
++  if (path.empty()) path="/";
++  if (parts.field_set&(1u<<UF_QUERY)) path+="?"+part(UF_QUERY);
++  ip_addr_t ip{};
++  if (int err=resolve(host,ip,budget)) return err;
++  if (int err=budget.stop()) return err;
++  int port=(parts.field_set&(1u<<UF_PORT)) ? parts.port : https ? 443 : 80;
++  Socket socket;
++  if (int err=dial(socket,ip,port,budget)) return err;
++  std::unique_ptr<Secure> secure;
++  if (https) {
++    secure.reset(new(std::nothrow) Secure);
++    if (!secure) return -1;
++    auto &cfg=secure->config;
++    auto &ssl=secure->ssl;
++    if (mbedtls_ssl_config_defaults(&cfg,MBEDTLS_SSL_IS_CLIENT,MBEDTLS_SSL_TRANSPORT_STREAM,
++                                   MBEDTLS_SSL_PRESET_DEFAULT)!=0) return -1;
++    mbedtls_ssl_conf_authmode(&cfg,MBEDTLS_SSL_VERIFY_REQUIRED);
++    if (esp_crt_bundle_attach(&cfg)!=ESP_OK || mbedtls_ssl_setup(&ssl,&cfg)!=0 ||
++        mbedtls_ssl_set_hostname(&ssl,host.c_str())!=0) return -1;
++    mbedtls_ssl_set_bio(&ssl,&socket.net,mbedtls_net_send,mbedtls_net_recv,nullptr);
++    for (;;) {
++      if (int err=budget.stop()) return err;
++      int n=mbedtls_ssl_handshake(&ssl);
++      if (!n) break;
++      if (!again(n,true)) return -1;
++      hal::delayMs(10);
++    }
++    if (mbedtls_ssl_get_verify_result(&ssl)!=0) return -1;
++  }
++  auto request="GET "+path+" HTTP/1.1\r\nHost: "+origin.substr(origin.find("://")+3)+
++               "\r\nUser-Agent: Arclet\r\nConnection: close\r\n\r\n";
++  for (size_t sent=0;sent<request.size();) {
++    if (int err=budget.stop()) return err;
++    errno=0;
++    auto *data=reinterpret_cast<const unsigned char*>(request.data()+sent);
++    auto n=https ? mbedtls_ssl_write(&secure->ssl,data,request.size()-sent)
++                 : lwip_send(socket.net.fd,data,request.size()-sent,0);
++    if (n>0) sent+=n;
++    else if (again(n,https)) hal::delayMs(10);
++    else return -1;
++  }
++
++  http_parser parser{}; http_parser_init(&parser,HTTP_RESPONSE);
++  Reply reply{sink,ctx,{}};
++  parser.data=&reply;
++  http_parser_settings settings{};
++  settings.on_header_field=Reply::field; settings.on_header_value=Reply::val;
++  settings.on_headers_complete=Reply::headers; settings.on_body=Reply::body;
++  settings.on_message_complete=Reply::complete;
++  char buffer[512];
++  while (!reply.done) {
++    if (int err=budget.stop()) return err;
++    errno=0;
++    auto n=https ? mbedtls_ssl_read(&secure->ssl,reinterpret_cast<unsigned char*>(buffer),sizeof buffer)
++                 : lwip_recv(socket.net.fd,buffer,sizeof buffer,0);
++    if (https && n==MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) n=0;
++#ifdef MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
++    if (n==MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue;
++#endif
++    if (again(n,https)) { hal::delayMs(10); continue; }
++    if (n<0) return -1;
++    auto used=http_parser_execute(&parser,&settings,buffer,n);
++    if (!reply.done && (!n || used!=static_cast<size_t>(n) || HTTP_PARSER_ERRNO(&parser)!=HPE_OK)) return -1;
++  }
++  if (int err=budget.stop()) return err;
++  const int status=parser.status_code;
++  if (!follow || (status!=301 && status!=302 && status!=303 && status!=307 && status!=308)) return status;
++  auto &to=reply.location;
++  if (to.empty()) return -1;
++  if (to.rfind("//",0)==0) url=part(UF_SCHEMA)+":"+to;
++  else if (to[0]=='/') url=origin+to;
++  else if (to[0]=='?') url=origin+part(UF_PATH)+to;
++  else if (to.find("://")!=to.npos) url=to;
++  else { auto base=path.substr(0,path.find('?')); url=origin+base.substr(0,base.rfind('/')+1)+to; }
++  if (https && url.rfind("https://",0)!=0) return -1;
++  return 0; // follow on a fresh socket, original host data is not reused
++}
++} // namespace arclet::hal::net::background
++
++namespace arclet::hal::net {
++int backgroundGet(const char *url, Sink sink,void *ctx,bool (*preempt)(),bool follow) {
++  const background::Budget budget{preempt,hal::millis(),follow ? 30000u : 6000u};
++  if (int err=budget.stop()) return err;
++  apiRelease();  // one live TLS socket on constrained physical boards
++  std::string target=url;
++  for (int hop=0;hop<6;++hop) {
++    int result=background::fetch(target,sink,ctx,budget,follow);
++    if (result) return result;
++  }
++  return -1;
++}
++} // namespace arclet::hal::net
