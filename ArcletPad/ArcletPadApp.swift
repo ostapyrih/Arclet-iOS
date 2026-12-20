@@ -2,6 +2,7 @@ import Combine
 import SwiftUI
 import UIKit
 import CoreGraphics
+import QuartzCore
 #if ARCLET_EMBEDDED_QEMU
 import CryptoKit
 import Darwin
@@ -10,14 +11,27 @@ import Darwin
 /// The engine supplies guest UART bytes and RGB565 frames in its own process.
 /// The iOS app must embed the interpreter before this view can boot a guest.
 @MainActor protocol KodeckEngine: AnyObject {
-    var onFrame: ((Data) -> Void)? { get set }
     var onFailure: ((String) -> Void)? { get set }
     var onStatus: ((String) -> Void)? { get set }
     func writeUART(_ bytes: [UInt8])
     func pause()
     func resume()
     func reset() -> Bool
-    func takeFrame() -> Data?
+    func takeFrame() -> KodeckFrameSample
+}
+
+@MainActor private final class KodeckDisplayLinkTarget: NSObject {
+    weak var panel: KodeckPanel?
+
+    init(_ panel: KodeckPanel) {
+        self.panel = panel
+        super.init()
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        guard let panel else { link.invalidate(); return }
+        panel.refreshDisplay()
+    }
 }
 
 @MainActor final class KodeckPanel: ObservableObject {
@@ -26,6 +40,7 @@ import Darwin
     @Published private(set) var thumb: CGPoint = .zero
     @Published private(set) var status = "Emulator core not linked"
     @Published private(set) var displayUpdatesPerSecond = 0.0
+    private var displayLink: CADisplayLink?
     private var displaySamples = 0
     private var displaySampleStart = DispatchTime.now().uptimeNanoseconds
     private var input = KodeckInput()
@@ -37,7 +52,6 @@ import Darwin
         self.engine?.pause()
         self.engine = engine
         status = "Waiting for Arclet to become active"
-        engine.onFrame = { [weak self] data in self?.draw(data) }
         engine.onFailure = { [weak self] error in self?.status = error }
         engine.onStatus = { [weak self] status in self?.status = status }
     }
@@ -64,7 +78,7 @@ import Darwin
     }
 
     func refreshDisplay() {
-        if let frame = engine?.takeFrame() { draw(frame) }
+        if let frame = engine?.takeFrame().changedFrame { draw(frame) }
         let t = DispatchTime.now().uptimeNanoseconds
         let elapsed = t - displaySampleStart
         if elapsed >= 1_000_000_000 {
@@ -82,11 +96,22 @@ import Darwin
     func clear() { input.cancel(); held = []; thumb = .zero }
     func active(_ on: Bool) {
         if on {
+            guard displayLink == nil, engine != nil else { return }
             displaySampleStart = DispatchTime.now().uptimeNanoseconds
             displaySamples = 0
             displayUpdatesPerSecond = 0
+            let target = KodeckDisplayLinkTarget(self)
+            let link = CADisplayLink(target: target, selector: #selector(KodeckDisplayLinkTarget.tick(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            displayLink = link
+            link.add(to: .main, forMode: .common)
             engine?.resume()
-        } else { clear(); engine?.pause() }
+        } else {
+            displayLink?.invalidate()
+            displayLink = nil
+            clear()
+            engine?.pause()
+        }
     }
     func startEmbeddedGuest() {
         #if ARCLET_EMBEDDED_QEMU
@@ -118,12 +143,18 @@ private final class ArcletBootLog: @unchecked Sendable {
     private let limit: UInt64 = 65_536
     private var current: URL?
     private var origin: UInt64 = 0
+    private var lastWrittenElapsed: UInt64?
+    private var fileLimitDropped: UInt64 = 0
+
+    private func elapsed() -> UInt64 { (DispatchTime.now().uptimeNanoseconds - origin) / 1_000_000 }
 
     func begin() {
         lock.lock()
         defer { lock.unlock() }
         current = nil
         origin = DispatchTime.now().uptimeNanoseconds
+        lastWrittenElapsed = nil
+        fileLimitDropped = 0
         do {
             let fm = FileManager.default
             let folder = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -145,10 +176,14 @@ private final class ArcletBootLog: @unchecked Sendable {
         guard let current, let handle = try? FileHandle(forWritingTo: current) else { return }
         defer { try? handle.close() }
         do {
-            let ms = (DispatchTime.now().uptimeNanoseconds - origin) / 1_000_000
+            let ms = elapsed()
             let line = Data("+\(ms)ms  \(message.prefix(256))\n".utf8)
-            guard try handle.seekToEnd() + UInt64(line.count) <= limit else { return }
+            guard try handle.seekToEnd() + UInt64(line.count) <= limit else {
+                if fileLimitDropped < UInt64.max { fileLimitDropped += 1 }
+                return
+            }
             try handle.write(contentsOf: line)
+            lastWrittenElapsed = ms
             try handle.synchronize()
         } catch { /* Diagnostics cannot stop the emulator. */ }
     }
@@ -163,6 +198,11 @@ private final class ArcletBootLog: @unchecked Sendable {
         let destination = FileManager.default.temporaryDirectory.appendingPathComponent("Arclet-Boot-Share.txt")
         let previous = current.deletingLastPathComponent().appendingPathComponent("Arclet-Boot-Previous.txt")
         var data = try Data(contentsOf: current)
+        if origin != 0 {
+            let last = lastWrittenElapsed.map { String($0) } ?? "none"
+            let info = "\n--- Export: host elapsed \(elapsed()) ms, last row elapsed \(last) ms, file-limit drops \(fileLimitDropped) ---\n"
+            data.append(Data(info.utf8))
+        }
         if let prior = try? Data(contentsOf: previous), !prior.isEmpty, prior.count <= Int(limit) {
             data.append(Data("\n--- Previous launch ---\n".utf8))
             data.append(prior)
@@ -186,13 +226,14 @@ private struct BootLogSheet: UIViewControllerRepresentable {
 
 struct ConsoleView: View {
     @AppStorage("showPerformanceOverlay") private var showPerformanceOverlay = false
+    @AppStorage("bootNetworkDiagnosticGuest") private var bootNetworkDiagnosticGuest = false
     @State private var requestedLaunch = false
     @State private var shareLog: BootLogShare?
     @State private var logUnavailable = false
     @State private var resetUnavailable = false
+    @State private var diagnosticRelaunch = false
     @StateObject private var panel = KodeckPanel()
     @Environment(\.scenePhase) private var phase
-    private let frameTick = Timer.publish(every: 1.0 / 60.0, on: .main, in: .common).autoconnect()
     private let inputTick = Timer.publish(every: 0.065, on: .main, in: .common).autoconnect()
     private let mint = Color(red: 0.65, green: 0.9, blue: 0.66)
 
@@ -215,6 +256,14 @@ struct ConsoleView: View {
                         if !panel.reset() { resetUnavailable = true }
                     } label: { Label("Reset", systemImage: "arrow.clockwise") }
                     Toggle("Performance Overlay", isOn: $showPerformanceOverlay)
+                    if Bundle.main.url(forResource: "studio-s3-diagnostic-factory", withExtension: "bin") != nil {
+                        Button {
+                            bootNetworkDiagnosticGuest.toggle()
+                            diagnosticRelaunch = true
+                        } label: {
+                            Label(bootNetworkDiagnosticGuest ? "Use Regular Guest on Next Launch" : "Use Network Diagnostic Guest on Next Launch", systemImage: "network")
+                        }
+                    }
                 } label: {
                     HStack(spacing: 5) {
                         Text("ARCLET  /  KODECK")
@@ -241,17 +290,73 @@ struct ConsoleView: View {
         } message: {
             Text("The virtual console hasn't started. Close and reopen Arclet to retry startup.")
         }
+        .alert("Reopen Arclet to switch guests", isPresented: $diagnosticRelaunch) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(bootNetworkDiagnosticGuest
+                 ? "Fully close and reopen Arclet. The diagnostic guest starts from the bundled firmware on a separate disk. Your regular saves stay untouched."
+                 : "Fully close and reopen Arclet to return to your regular guest and saves.")
+        }
         .onChange(of: phase) { newPhase in
             if requestedLaunch { panel.active(newPhase == .active) }
-        }
-        .onReceive(frameTick) { _ in
-            if requestedLaunch && phase == .active { panel.refreshDisplay() }
         }
         .onReceive(inputTick) { _ in
             if requestedLaunch && phase == .active { panel.pulseInput() }
         }
         .onDisappear { panel.active(false) }
+#if targetEnvironment(simulator) && ARCLET_SIM_STORE_TEST
+        .task {
+            guard ProcessInfo.processInfo.environment["ARCLET_SIM_STORE_TEST"] == "1" else { return }
+            await runSimulatorStoreCheck()
+        }
+#endif
     }
+
+#if targetEnvironment(simulator) && ARCLET_SIM_STORE_TEST
+    @MainActor private func runSimulatorStoreCheck() async {
+        guard !requestedLaunch,
+              Bundle.main.url(forResource: "studio-s3-diagnostic-factory", withExtension: "bin") != nil else { return }
+        // Only a dedicated simulator build, on a fresh CI simulator, reads this
+        // flag. Use the same startup and button-pulse path as the real UI.
+        UserDefaults.standard.set(true, forKey: "bootNetworkDiagnosticGuest")
+        requestedLaunch = true
+        panel.startEmbeddedGuest()
+        panel.active(phase == .active)
+
+        let log = ArcletBootLog.shared
+        let support = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                   appropriateFor: nil, create: false)
+        let url = support?.appendingPathComponent("Arclet-Boot.txt")
+        let deadline = DispatchTime.now().uptimeNanoseconds + 210_000_000_000
+        var catalogReady = false
+        var catalogDNSFailure = false
+        while !Task.isCancelled && DispatchTime.now().uptimeNanoseconds < deadline {
+            let text = url.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+            let readiness = SimulatorStoreCatalogGate.readiness(text)
+            catalogDNSFailure = catalogDNSFailure || readiness.dnsFailure
+            if readiness.ready && text.contains("First nonblank framebuffer received") {
+                catalogReady = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        guard !Task.isCancelled else { return }
+        guard catalogReady else {
+            log.write(catalogDNSFailure
+                      ? "Simulator Store: guest DNS failed before a successful catalog HTTP 200 after SNTP sync"
+                      : "Simulator Store: no catalog HTTP 200 after SNTP sync before deadline")
+            return
+        }
+        log.write("Simulator Store: driving launcher controls")
+        // Fresh profile: confirm English, move from Games to Store, open the
+        // card, then confirm Install. A new pulse follows each release window.
+        for button in [KodeckKey.a, .right, .a, .a] {
+            guard !Task.isCancelled else { return }
+            panel.activateButton(button)
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+    }
+#endif
 
     private var screen: some View {
         ZStack {
@@ -418,38 +523,10 @@ struct ConsoleView: View {
 }
 
 #if ARCLET_EMBEDDED_QEMU
-private final class FrameMailbox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var frame: Data?
-    private var sawVisibleFrame = false
-    var hasVisibleFrame: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return sawVisibleFrame
-    }
-    func offer(_ bytes: UnsafePointer<UInt8>, count: Int) {
-        guard count == KodeckVideo.width * KodeckVideo.height * 2 else { return }
-        let copy = Data(bytes: bytes, count: count)
-        lock.lock()
-        if sawVisibleFrame || copy.contains(where: { $0 != 0 }) {
-            sawVisibleFrame = true
-            frame = copy
-        }
-        lock.unlock()
-    }
-    func take() -> Data? {
-        lock.lock()
-        defer { lock.unlock() }
-        let value = frame
-        frame = nil
-        return value
-    }
-}
-
 private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
                                _ context: UnsafeMutableRawPointer?) {
     guard let bytes, let context else { return }
-    Unmanaged<FrameMailbox>.fromOpaque(context).takeUnretainedValue().offer(bytes, count: count)
+    Unmanaged<KodeckFrameMailbox>.fromOpaque(context).takeUnretainedValue().offer(bytes, count: count)
 }
 
 private func receiveBootTrace(_ text: UnsafePointer<CChar>?) {
@@ -549,7 +626,7 @@ private final class ArcletNative: @unchecked Sendable {
 
 @MainActor private final class EmbeddedKodeckEngine: KodeckEngine {
     static let shared = EmbeddedKodeckEngine()
-    private let mailbox = FrameMailbox()
+    private let mailbox = KodeckFrameMailbox()
     private var native: ArcletNative?
     private var wantsPause = false
     private enum BootPhase: String {
@@ -565,12 +642,11 @@ private final class ArcletNative: @unchecked Sendable {
     private var guestDispatchedAt: UInt64?
     private var startupWatchdog: Task<Void, Never>?
     var onStatus: ((String) -> Void)?
-    var onFrame: ((Data) -> Void)?
     var onFailure: ((String) -> Void)?
 
-    func takeFrame() -> Data? {
+    func takeFrame() -> KodeckFrameSample {
         let frame = mailbox.take()
-        if frame != nil && !startupFinished {
+        if frame.changedFrame != nil && !startupFinished {
             ArcletBootLog.shared.write("First nonblank framebuffer received")
             startupFinished = true
             startupWatchdog?.cancel()
@@ -600,10 +676,8 @@ private final class ArcletNative: @unchecked Sendable {
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) }
                 catch { return }
                 guard let self, !self.startupFinished else { return }
-                if box.hasVisibleFrame {
-                    if let frame = self.takeFrame() { self.onFrame?(frame) }
-                    return
-                }
+                // Only the display link can take and present a frame.
+                if box.hasVisibleFrame { return }
                 let now = DispatchTime.now().uptimeNanoseconds
                 if let guestStart = self.guestDispatchedAt {
                     let elapsed = (now - guestStart) / 1_000_000_000
@@ -717,7 +791,7 @@ private final class ArcletNative: @unchecked Sendable {
         }
     }
 
-    nonisolated private static func runGuest(_ arguments: [String], mailbox: FrameMailbox, native: ArcletNative) throws -> Int32 {
+    nonisolated private static func runGuest(_ arguments: [String], mailbox: KodeckFrameMailbox, native: ArcletNative) throws -> Int32 {
         var argv = arguments.map { strdup($0) }
         guard argv.allSatisfy({ $0 != nil }) else {
             argv.forEach { free($0) }
@@ -783,22 +857,41 @@ private final class ArcletNative: @unchecked Sendable {
 
     nonisolated private static func guestArguments(progress: @Sendable (BootPhase) -> Void) async throws -> [String] {
         let fm = FileManager.default
-        // The pre-unified Kodeck alpha used a different target and update channel.
-        // Leave its flash and saves intact; the Studio S3 guest owns a separate disk
-        // and keeps it across app updates and ordinary starts.
-        let base = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                              appropriateFor: nil, create: true).appendingPathComponent("StudioS3", isDirectory: true)
+        let flashBytes = 16 * 1024 * 1024
+        func readFactory(_ url: URL) throws -> Data {
+            let length = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard (1...flashBytes).contains(length) else { throw CocoaError(.fileReadCorruptFile) }
+            return try Data(contentsOf: url, options: .mappedIfSafe)
+        }
+        let diagnosticURL = UserDefaults.standard.bool(forKey: "bootNetworkDiagnosticGuest")
+            ? Bundle.main.url(forResource: "studio-s3-diagnostic-factory", withExtension: "bin") : nil
+        let diagnosticSeed = try diagnosticURL.map(readFactory)
+        let diagnosticDigest = diagnosticSeed.map { seed in
+            SHA256.hash(data: seed).map { String(format: "%02x", $0) }.joined()
+        }
+        if let diagnosticDigest {
+            ArcletBootLog.shared.write("Guest storage: network diagnostic factory sha256 " + diagnosticDigest)
+        } else {
+            ArcletBootLog.shared.write("Guest storage: regular")
+        }
+        let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                 appropriateFor: nil, create: true)
+        // Give each signed factory its own diagnostic disk; never replace any
+        // existing guest's flash or eFuse, including the old unkeyed diagnostic disk.
+        let base = StudioS3GuestStorage.directory(in: support, diagnosticFactoryDigest: diagnosticDigest)
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
         let flash = base.appendingPathComponent("flash.bin")
         let efuse = base.appendingPathComponent("efuse.bin")
-        let flashBytes = 16 * 1024 * 1024
         if !fm.fileExists(atPath: flash.path) {
-            guard let seed = Bundle.main.url(forResource: "studio-s3-factory", withExtension: "bin") else {
-                throw CocoaError(.fileNoSuchFile)
+            var image: Data
+            if let diagnosticSeed {
+                image = diagnosticSeed
+            } else {
+                guard let seed = Bundle.main.url(forResource: "studio-s3-factory", withExtension: "bin") else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+                image = try readFactory(seed)
             }
-            let length = try seed.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard (1...flashBytes).contains(length) else { throw CocoaError(.fileReadCorruptFile) }
-            var image = try Data(contentsOf: seed)
             image.append(Data(repeating: 0xff, count: flashBytes - image.count))
             try image.write(to: flash, options: .atomic)
         }

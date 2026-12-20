@@ -7,6 +7,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from importlib.util import module_from_spec, spec_from_file_location
@@ -57,6 +58,64 @@ class StudioFactoryTest(unittest.TestCase):
 
     def test_signed_studio_factory(self):
         self.assertEqual(self.checked(self.inputs()), ("0.2.6", self.image))
+
+    def test_signed_simulator_cannot_cross_device_lane(self):
+        self.image += stage.SIMULATOR_SNTP_MARKER
+        entry = self.manifest["factory"]["studio-s3"]
+        entry.update(size=len(self.image), sha512=hashlib.sha512(self.image).hexdigest())
+        self.manifest["simulator_only"] = True
+        files, manifest_digest = self.local_inputs()
+        read = lambda name, maximum: files[name]
+        self.assertEqual(stage.verified_local_factory(
+            read, OPENSSL, manifest_digest, self.root, simulator_fixture=True), ("0.2.6", self.image))
+        with self.assertRaisesRegex(ValueError, "simulator-only"):
+            stage.verified_local_factory(read, OPENSSL, manifest_digest, self.root)
+        with self.assertRaisesRegex(ValueError, "simulator-only"):
+            self.checked(self.inputs())
+        self.manifest.pop("simulator_only")
+        files, manifest_digest = self.local_inputs()
+        with self.assertRaisesRegex(ValueError, "Factory bytes"):
+            stage.verified_local_factory(lambda name, maximum: files[name], OPENSSL, manifest_digest, self.root)
+
+    def test_signed_production_cannot_be_substituted_for_simulator_fixture(self):
+        files, manifest_digest = self.local_inputs()
+        with self.assertRaisesRegex(ValueError, "simulator-only"):
+            stage.verified_local_factory(lambda name, maximum: files[name],
+                                         OPENSSL, manifest_digest, self.root, simulator_fixture=True)
+
+    def local_inputs(self):
+        files = self.inputs()
+        manifest = files[stage.CHANNEL + "firmware.json"]
+        return {
+            "firmware.json": manifest,
+            "firmware.json.sig": files[stage.CHANNEL + "firmware.json.sig"],
+            "factory-studio-s3.bin": self.image,
+        }, hashlib.sha256(manifest).hexdigest()
+
+    def test_local_directory_and_archive(self):
+        files, manifest_digest = self.local_inputs()
+        directory = self.folder / "factory"
+        directory.mkdir()
+        archive = self.folder / "factory.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            for name, blob in files.items():
+                (directory / name).write_bytes(blob)
+                bundle.writestr(name, blob)
+        self.assertEqual(stage.verified_local_factory(
+            stage.directory_reader(directory), OPENSSL, manifest_digest, self.root), ("0.2.6", self.image))
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertEqual(stage.verified_local_factory(
+                stage.archive_reader(bundle), OPENSSL, manifest_digest, self.root), ("0.2.6", self.image))
+
+    def test_local_requires_exact_manifest_digest_and_complete_package(self):
+        files, manifest_digest = self.local_inputs()
+        read = lambda name, maximum: files[name]
+        for incorrect in (None, "0" * 64):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                stage.verified_local_factory(read, OPENSSL, incorrect, self.root)
+        del files["firmware.json.sig"]
+        with self.assertRaises(KeyError):
+            stage.verified_local_factory(read, OPENSSL, manifest_digest, self.root)
 
     def test_tampered_manifest(self):
         files = self.inputs()

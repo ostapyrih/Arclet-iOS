@@ -147,3 +147,47 @@ struct KodeckControlTracker<TouchID: Hashable> {
 
     mutating func reset() { owners.removeAll(); thumb = .zero }
 }
+
+enum StudioS3GuestStorage {
+    static func directory(in support: URL, diagnosticFactoryDigest: String?) -> URL {
+        guard let diagnosticFactoryDigest else {
+            return support.appendingPathComponent("StudioS3", isDirectory: true)
+        }
+        return support.appendingPathComponent("StudioS3Diagnostic", isDirectory: true)
+            .appendingPathComponent(diagnosticFactoryDigest, isDirectory: true)
+    }
+}
+
+#if !os(iOS) || targetEnvironment(simulator)
+/// The worker's end marker reports completion, not a successfully fetched catalog.
+enum SimulatorStoreCatalogGate {
+    static func readiness(_ log: String) -> (ready: Bool, dnsFailure: Bool) {
+        var synced = false, inCatalog = false, receivedBody = false, dnsFailure = false
+        for line in log.split(separator: "\n") {
+            guard let marker = line.range(of: "ms  QEMU: [netdiag] service="),
+                  line.first == "+", line[line.index(after: line.startIndex)..<marker.lowerBound].allSatisfy(\.isNumber)
+            else { continue }
+            let fields = line[marker.upperBound...].split(separator: " ")
+            guard fields.count == 4, fields[1].hasPrefix("stage="),
+                  fields[2].hasPrefix("elapsed_ms="), fields[3].hasPrefix("status="),
+                  UInt(fields[2].dropFirst(11)) != nil,
+                  let status = Int(fields[3].dropFirst(7)) else { continue }
+            let service = fields[0], stage = fields[1].dropFirst(6)
+            if service == "time", stage == "sntp_ready", status == 0 { synced = true }
+            guard synced else { continue }
+            if service == "worker", stage == "store_start", status == 0 {
+                inCatalog = true
+                receivedBody = false
+            } else if inCatalog {
+                if service == "http", stage == "body_end", status == 200 { receivedBody = true }
+                if service == "http", stage == "dns_failed" { dnsFailure = true }
+                if service == "worker", stage == "store_end" {
+                    if receivedBody, status == 0 { return (true, dnsFailure) }
+                    inCatalog = false
+                }
+            }
+        }
+        return (false, dnsFailure)
+    }
+}
+#endif

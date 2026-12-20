@@ -8,6 +8,7 @@ import struct
 import subprocess
 import tempfile
 import urllib.request
+import zipfile
 from pathlib import Path
 
 RELEASES = "https://github.com/ostapyrih/Arclet/releases/download/"
@@ -40,6 +41,19 @@ def verify_ed25519(openssl, public_key, data, signature):
              "-sigfile", str(tmp / "signature")],
             check=True, stdout=subprocess.DEVNULL,
         )
+
+
+SIMULATOR_SNTP_MARKER = b"arclet-studio-simulator-sntp-fixture-v1"
+
+
+def check_factory_mode(manifest, image, simulator_fixture):
+    data = json.loads(manifest)
+    if "simulator_only" in data and data["simulator_only"] is not True:
+        raise ValueError("Invalid signed simulator-only marker")
+    if (data.get("simulator_only") is True) != simulator_fixture:
+        raise ValueError("Wrong firmware lane: simulator-only artifacts cannot be packaged for devices")
+    if (SIMULATOR_SNTP_MARKER in image) != simulator_fixture:
+        raise ValueError("Factory bytes do not match the authorized simulator lane")
 
 
 def factory_descriptor(manifest, signature, openssl, root=ROOT):
@@ -81,15 +95,82 @@ def verified_factory(fetch, openssl, root=ROOT):
     image = fetch(url, size)
     if len(image) != size or hashlib.sha512(image).hexdigest() != digest:
         raise ValueError("Studio S3 factory failed signed length or SHA-512 check")
+    check_factory_mode(manifest, image, False)
     return version, image
+
+
+def verified_local_factory(read, openssl, expected_manifest_sha256, root=ROOT, *, simulator_fixture=False):
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", expected_manifest_sha256 or ""):
+        raise ValueError("An exact SHA-256 for the diagnostic package manifest is required")
+    manifest = read("firmware.json", MAX_MANIFEST)
+    if hashlib.sha256(manifest).hexdigest() != expected_manifest_sha256.lower():
+        raise ValueError("Diagnostic manifest SHA-256 does not match the selected candidate")
+    signature = read("firmware.json.sig", 200)
+    version, _, size, digest = factory_descriptor(manifest, signature, openssl, root)
+    image = read("factory-studio-s3.bin", size)
+    if len(image) != size or hashlib.sha512(image).hexdigest() != digest:
+        raise ValueError("Studio S3 factory failed signed length or SHA-512 check")
+    check_factory_mode(manifest, image, simulator_fixture)
+    return version, image
+
+
+def directory_reader(directory):
+    def read(name, maximum):
+        with (directory / name).open("rb") as stream:
+            data = stream.read(maximum + 1)
+        if not 0 < len(data) <= maximum:
+            raise ValueError(f"Incorrect diagnostic file size: {name}")
+        return data
+    return read
+
+
+def archive_reader(bundle):
+    def read(name, maximum):
+        entries = [item for item in bundle.infolist() if item.filename == name]
+        if len(entries) != 1 or not 0 < entries[0].file_size <= maximum:
+            raise ValueError(f"Missing, duplicate or oversized diagnostic archive file: {name}")
+        with bundle.open(entries[0]) as stream:
+            data = stream.read(maximum + 1)
+        if not 0 < len(data) <= maximum:
+            raise ValueError(f"Incorrect diagnostic archive file size: {name}")
+        return data
+    return read
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--openssl", default="openssl")
     parser.add_argument("--output", required=True, type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--directory", type=Path)
+    source.add_argument("--archive", type=Path)
+    parser.add_argument("--manifest-sha256")
+    parser.add_argument("--simulator-root-pub", type=Path,
+                        help="read the ephemeral packaging root (only for local simulator fixture)")
+    parser.add_argument("--simulator-fixture", action="store_true",
+                        help="require signed simulator-only metadata and matching factory bytes")
     args = parser.parse_args()
-    version, image = verified_factory(get, args.openssl)
+    if args.simulator_fixture and not (args.archive or args.directory):
+        parser.error("--simulator-fixture requires a local signed diagnostic package")
+    if args.simulator_root_pub and not args.simulator_fixture:
+        parser.error("--simulator-root-pub is only permitted for a simulator fixture")
+    root = ROOT
+    if args.simulator_root_pub:
+        root_text = args.simulator_root_pub.read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"[a-fA-F0-9]{64}", root_text):
+            parser.error("Expected one raw Ed25519 public key in hexadecimal")
+        root = bytes.fromhex(root_text)
+    if args.directory:
+        version, image = verified_local_factory(directory_reader(args.directory), args.openssl, args.manifest_sha256,
+                                                root, simulator_fixture=args.simulator_fixture)
+    elif args.archive:
+        with zipfile.ZipFile(args.archive) as bundle:
+            version, image = verified_local_factory(archive_reader(bundle), args.openssl, args.manifest_sha256,
+                                                    root, simulator_fixture=args.simulator_fixture)
+    elif args.manifest_sha256:
+        parser.error("--manifest-sha256 is only valid for a local diagnostic package")
+    else:
+        version, image = verified_factory(get, args.openssl)
     args.output.write_bytes(image)
     print(f"Verified Studio S3 factory v{version} ({len(image)} bytes)")
 

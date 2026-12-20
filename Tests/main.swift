@@ -25,7 +25,40 @@ var pixels = Data(repeating: 0, count: KodeckVideo.byteCount)
 pixels.replaceSubrange(0..<6, with: [0x00, 0xf8, 0xe0, 0x07, 0x1f, 0x00])
 let rgba = KodeckVideo.rgba(pixels)!
 precondition(Array(rgba.prefix(16)) == [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 255])
-print("Kodeck UART and RGB565 tests passed")
+let frameMailbox = KodeckFrameMailbox()
+var liveRGB = [UInt8](repeating: 0, count: KodeckVideo.byteCount)
+func guestCommit(_ count: Int = KodeckVideo.byteCount) {
+    liveRGB.withUnsafeBufferPointer { frameMailbox.offer($0.baseAddress!, count: count) }
+}
+guestCommit(KodeckVideo.byteCount - 1)
+precondition(frameMailbox.take().guestCommits == 0)
+guestCommit()
+let blankCommit = frameMailbox.take()
+precondition(blankCommit.changedFrame == nil && blankCommit.guestCommits == 1)
+precondition(!frameMailbox.hasVisibleFrame)
+liveRGB[0] = 9
+liveRGB[liveRGB.count - 1] = 10
+guestCommit()
+liveRGB[0] = 20  // The next guest frame is only partially drawn.
+let stableCommit = frameMailbox.take()
+precondition(stableCommit.changedFrame?.first == 9 && stableCommit.changedFrame?.last == 10)
+precondition(stableCommit.guestCommits == 2 && frameMailbox.hasVisibleFrame)
+precondition(frameMailbox.take().changedFrame == nil)
+liveRGB[liveRGB.count - 1] = 21
+guestCommit()
+liveRGB[0] = 30
+liveRGB[liveRGB.count - 1] = 31
+guestCommit()
+let latestCommit = frameMailbox.take()
+precondition(latestCommit.changedFrame?.first == 30 && latestCommit.changedFrame?.last == 31)
+precondition(latestCommit.guestCommits == 4)  // Batched host tick did not erase a guest commit.
+guestCommit()
+let repeatedCommit = frameMailbox.take()
+precondition(repeatedCommit.changedFrame == nil && repeatedCommit.guestCommits == 5)
+liveRGB = [UInt8](repeating: 0, count: KodeckVideo.byteCount)
+guestCommit()
+precondition(frameMailbox.take().changedFrame?.allSatisfy { $0 == 0 } == true)
+print("Kodeck exact completed-frame snapshots, repeats, and RGB565 passed")
 
 func shifted(_ center: CGPoint, x: CGFloat = 0, y: CGFloat = 0) -> CGPoint {
     CGPoint(x: center.x + x, y: center.y + y)
@@ -94,3 +127,32 @@ func verifyTouchLayout(_ size: CGSize) {
 verifyTouchLayout(CGSize(width: 667, height: 375)) // iPhone 6s landscape
 verifyTouchLayout(CGSize(width: 756, height: 369)) // iPhone 13 landscape, conservative safe area
 print("Kodeck landscape hit targets, multitouch, cancellation and full-radius thumb passed")
+
+let support = URL(fileURLWithPath: "/arclet-test-support", isDirectory: true)
+let regular = StudioS3GuestStorage.directory(in: support, diagnosticFactoryDigest: nil)
+let legacyDiagnostic = support.appendingPathComponent("StudioS3Diagnostic", isDirectory: true)
+let firstDigest = String(repeating: "a", count: 64)
+let secondDigest = String(repeating: "b", count: 64)
+let first = StudioS3GuestStorage.directory(in: support, diagnosticFactoryDigest: firstDigest)
+let second = StudioS3GuestStorage.directory(in: support, diagnosticFactoryDigest: secondDigest)
+precondition(regular == support.appendingPathComponent("StudioS3", isDirectory: true))
+precondition(first != legacyDiagnostic && first != regular && first != second)
+precondition(first.deletingLastPathComponent() == legacyDiagnostic)
+precondition(first.lastPathComponent == firstDigest)
+precondition(first == StudioS3GuestStorage.directory(in: support, diagnosticFactoryDigest: firstDigest))
+print("Studio S3 diagnostic factory generations are isolated from regular and existing disks")
+
+func netdiag(_ service: String, _ stage: String, _ status: Int) -> String {
+    "+100ms  QEMU: [netdiag] service=\(service) stage=\(stage) elapsed_ms=1 status=\(status)\n"
+}
+let timeOK = netdiag("time", "sntp_ready", 0)
+let beginCatalog = netdiag("worker", "store_start", 0)
+let endCatalog = netdiag("worker", "store_end", 0)
+let httpOK = netdiag("http", "body_end", 200)
+let dnsError = netdiag("http", "dns_failed", 32769)
+let failedCatalog = SimulatorStoreCatalogGate.readiness(httpOK + timeOK + beginCatalog + dnsError + endCatalog)
+precondition(!failedCatalog.ready && failedCatalog.dnsFailure)
+precondition(!SimulatorStoreCatalogGate.readiness(timeOK + httpOK + beginCatalog + endCatalog).ready)
+precondition(!SimulatorStoreCatalogGate.readiness(timeOK + beginCatalog + httpOK).ready)
+precondition(SimulatorStoreCatalogGate.readiness(timeOK + beginCatalog + dnsError + endCatalog + beginCatalog + httpOK + endCatalog).ready)
+print("Simulator Store input gate rejects returned-but-DNS-failed catalog")

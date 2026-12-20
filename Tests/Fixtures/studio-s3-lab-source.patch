@@ -1,0 +1,249 @@
+--- a/os/port/esp32/net.cpp
++++ b/os/port/esp32/net.cpp
+@@ -10,6 +10,12 @@
+ #include <esp_timer.h>
+ #include <esp_netif.h>
+ #include <esp_sntp.h>
++#if defined(ARCLET_STUDIO_SIMULATOR_SNTP_FIXTURE)
++#include <lwip/ip_addr.h>
++#if !defined(ARCLET_STUDIO_S3)
++#error "Simulator SNTP fixture is only valid on the Studio S3 guest"
++#endif
++#endif
+ #include <esp_wifi.h>
+ #include <esp_now.h>
+ #include <freertos/FreeRTOS.h>
+@@ -424,8 +430,17 @@
+ void timeSync() {
+   if (esp_sntp_enabled()) esp_sntp_stop();
+   esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
++#if defined(ARCLET_STUDIO_SIMULATOR_SNTP_FIXTURE)
++  // SLIRP's host alias routes to the runner's 127.0.0.1:10123. Only
++  // this isolated test build uses the alternate server and port.
++  hal::log("[net] arclet-studio-simulator-sntp-fixture-v1\n");
++  ip_addr_t fixture{};
++  IP_ADDR4(&fixture, 10, 0, 2, 2);
++  esp_sntp_setserver(0, &fixture);
++#else
+   esp_sntp_setservername(0, "time.google.com");
+   esp_sntp_setservername(1, "pool.ntp.org");
++#endif
+   esp_sntp_init();
+ #if defined(ARCLET_STUDIO_S3)
+   netdiag::event("time", "sntp_start", 0, esp_sntp_enabled() ? 0 : -1);
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -15,3 +15,16 @@
+ endif()
+ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+ project(arclet)
++
++if("$ENV{ARCLET_SIMULATOR_SNTP_FIXTURE}" STREQUAL "1")
++  # Dedicated signed package-only simulator fixture; never set in either
++  # release workflow. The guest still synchronizes through lwIP UDP/SNTP.
++  if(NOT "$ENV{ARCLET_PIOENV}" STREQUAL "studio-s3" OR
++     NOT "$ENV{ARCLET_SIMULATOR_PACKAGE_ONLY}" STREQUAL "1")
++    message(FATAL_ERROR "Simulator SNTP fixture requires a Studio S3 package-only build")
++  endif()
++  idf_component_get_property(arclet_fixture_lwip lwip COMPONENT_LIB)
++  idf_component_get_property(arclet_fixture_firmware firmware COMPONENT_LIB)
++  target_compile_definitions(${arclet_fixture_lwip} PRIVATE SNTP_PORT=10123)
++  target_compile_definitions(${arclet_fixture_firmware} PRIVATE ARCLET_STUDIO_SIMULATOR_SNTP_FIXTURE=1)
++endif()
+--- a/os/tools/pio_build_games.py
++++ b/os/tools/pio_build_games.py
+@@ -22,8 +22,18 @@
+ # Developer or release build. A release (ARCLET_RELEASE=1) trusts no dev key and no unsigned
+ # module, so its embedded modules are signed with the store's key and certificate.
+ release = os.environ.get("ARCLET_RELEASE") == "1"
++fixture_modules = None
++if os.environ.get("ARCLET_SIMULATOR_SNTP_FIXTURE") == "1":
++    if (not release or env["PIOENV"] != "studio-s3" or  # noqa: F821
++            os.environ.get("ARCLET_SIMULATOR_PACKAGE_ONLY") != "1"):
++        sys.exit("refusing to build lab firmware outside the simulator-only release-mode lane")
++    from reuse_studio_modules import official_modules
++    fixture_modules = official_modules(
++        os.environ["ARCLET_SIMULATOR_MODULE_SOURCE"],
++        os.environ["ARCLET_SIMULATOR_MODULE_MANIFEST_SHA256"],
++        os.path.join(root, "keys", "project.pub"))
+ env.Append(CPPDEFINES=[("ARCLET_DEV_MODE", 0 if release else 1)])  # noqa: F821
+-if release:
++if release and fixture_modules is None:
+     store_key = os.path.join(root, "keys", "publishers", "store.key")
+     store_cert = os.path.join(root, "keys", "publishers", "store.cert")
+     os.environ.setdefault("ARCLET_SIGN_KEY", store_key)
+@@ -81,13 +91,16 @@
+     meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {}
+     if meta.get("embedded") is not True:
+         continue
+-    subprocess.run([sys.executable, os.path.join(root, "os", "tools", "build_game.py"), gdir], check=True)
+     name = meta.get("name", {}).get("en", gid)
+     if (meta.get("kind") == "system") != (os.path.dirname(gdir) == apps_dir):
+         sys.exit(f"{meta_path}: system apps live in apps/, games in games/")
+     file = f"{gid}.{mcu}.arc" if meta.get("kind") == "system" else f"{gid}.arc"
+-    with open(os.path.join(root, "build", "games", file), "rb") as f:
+-        blob = f.read()
++    if fixture_modules is not None:
++        blob = fixture_modules[gid]
++    else:
++        subprocess.run([sys.executable, os.path.join(root, "os", "tools", "build_game.py"), gdir], check=True)
++        with open(os.path.join(root, "build", "games", file), "rb") as f:
++            blob = f.read()
+     print(f"embedded {file}: {len(blob)} B")
+     entries.append((gid, name, blob))
+ 
+@@ -113,10 +126,13 @@
+ 
+ # The update self-check loads and runs this module (kernel.cpp). It is signed like a Store
+ # game, so the check also covers signatures. Only this board's architecture is embedded.
+-subprocess.run([sys.executable, os.path.join(root, "os", "tools", "build_game.py"),
+-                os.path.join(root, "os", "selftest")], check=True)
+-with open(os.path.join(root, "build", "games", f"os-selftest.{mcu}.arc"), "rb") as f:
+-    probe = f.read()
++if fixture_modules is not None:
++    probe = fixture_modules["os-selftest"]
++else:
++    subprocess.run([sys.executable, os.path.join(root, "os", "tools", "build_game.py"),
++                    os.path.join(root, "os", "selftest")], check=True)
++    with open(os.path.join(root, "build", "games", f"os-selftest.{mcu}.arc"), "rb") as f:
++        probe = f.read()
+ write_header("self_test.h", "// Generated by os/tools/pio_build_games.py from os/selftest. Do not edit.\n#pragma once\n"
+              "#include <stdint.h>\n\n"
+              f"alignas(4) static const uint8_t kSelfTestModule[] = {{{','.join(map(str, probe))}}};\n")
+--- a/os/tools/arcrelease.py
++++ b/os/tools/arcrelease.py
+@@ -32,6 +32,7 @@
+ 
+ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+ ARC_SIG_MAGIC = 0x47535241
++SIMULATOR_SNTP_MARKER = b"arclet-studio-simulator-sntp-fixture-v1"
+ 
+ 
+ def envs():
+@@ -66,14 +67,18 @@
+     """images: {board: (path, partitions)}. Returns the manifest bytes."""
+     os.makedirs(out, exist_ok=True)
+     entries = {}
++    simulator_ota = set()
+     for board, (path, parts) in sorted(images.items()):
+         blob = open(path, "rb").read()
++        if SIMULATOR_SNTP_MARKER in blob:
++            simulator_ota.add(board)
+         name = f"firmware-{board}.bin"
+         if os.path.abspath(path) != os.path.abspath(os.path.join(out, name)):
+             shutil.copyfile(path, os.path.join(out, name))
+         entries[board] = {"url": base_url + name, "size": len(blob), "sha512": hashlib.sha512(blob).hexdigest(),
+                           "partitions": parts}
+     manifest = {"format": 0, "version": version, "date": date, "abi": abi(), "changes": changes, "images": entries}
++    simulator_factory = set()
+     if factories:
+         factory_entries = {}
+         for board, path in sorted(factories.items()):
+@@ -83,6 +88,8 @@
+                 blob = image.read()
+             if not blob:
+                 raise ValueError(f"empty factory image: {path}")
++            if SIMULATOR_SNTP_MARKER in blob:
++                simulator_factory.add(board)
+             name = f"factory-{board}.bin"
+             destination = os.path.join(out, name)
+             if os.path.abspath(path) != os.path.abspath(destination):
+@@ -91,6 +98,12 @@
+                                       "sha512": hashlib.sha512(blob).hexdigest(),
+                                       "partitions": entries[board]["partitions"]}
+         manifest["factory"] = factory_entries
++    if simulator_ota or simulator_factory:
++        if (simulator_ota != {"studio-s3"} or simulator_factory != {"studio-s3"}
++                or set(entries) != {"studio-s3"} or set(factories or {}) != {"studio-s3"}
++                or os.environ.get("ARCLET_SIMULATOR_PACKAGE_ONLY") != "1"):
++            raise ValueError("Simulator SNTP guest must remain a separate Studio S3 package-only artifact")
++        manifest["simulator_only"] = True
+     data = (json.dumps(manifest, ensure_ascii=False, indent=1) + "\n").encode()
+     open(os.path.join(out, "firmware.json"), "wb").write(data)
+     open(os.path.join(out, "firmware.json.sig"), "wb").write((open(cert, "rb").read() if cert else b"") + sign(data, key))
+--- /dev/null
++++ b/os/tools/reuse_studio_modules.py
+@@ -0,0 +1,83 @@
++"""Reuse production-signed embedded modules in an isolated simulator guest."""
++import hashlib
++import json
++from pathlib import Path
++import re
++import struct
++import zipfile
++
++import ed25519
++
++
++def verify_system_signature(data, pair, root):
++    cert, sig = pair[:128], pair[128:]
++    if (len(pair) != 200 or cert[:4] != b"ARCC" or cert[4:8] != root[:4]
++            or cert[40:64].rstrip(b"\0") != b"system" or sig[:4] != b"ARSG"
++            or sig[4:8] != cert[8:12] or not ed25519.verify(root, cert[:64], cert[64:])
++            or not ed25519.verify(cert[8:40], data, sig[8:])):
++        raise ValueError("official system signature did not verify")
++
++
++def extract_signed_modules(image, root):
++    certs = []
++    for match in re.finditer(b"ARCC", image):
++        start = match.start()
++        cert, sig = image[start:start+128], image[start+128:start+200]
++        if (len(sig) == 72 and cert[4:8] == root[:4] and sig[:4] == b"ARSG"
++                and sig[4:8] == cert[8:12] and cert[40:64].rstrip(b"\0") == b"store"
++                and ed25519.verify(root, cert[:64], cert[64:])):
++            certs.append((start, cert, sig))
++    modules = {}
++    for match in re.finditer(b"ACL0", image):
++        start = match.start()
++        if start + 28 > len(image):
++            continue
++        _, _, hs, mo, ms, _, _, _ = struct.unpack_from("<IHHIIIII", image, start)
++        if hs != 28 or mo < hs or ms not in (356, 372) or start + mo + ms > len(image):
++            continue
++        manifest = image[start+mo:start+mo+ms]
++        if manifest[:4] != b"ARCM":
++            continue
++        # The base signed manifest keeps id[28] at offset 152; optional
++        # system metadata extends its end without moving the base fields.
++        ident = manifest[152:180].split(b"\0", 1)[0]
++        if not re.fullmatch(rb"[a-z0-9_-]{1,27}", ident):
++            continue
++        for offset, cert, sig in certs:
++            if not start + mo + ms <= offset <= start + 512 * 1024:
++                continue
++            if ed25519.verify(cert[8:40], image[start:offset+128], sig[8:]):
++                name = ident.decode("ascii")
++                if name in modules:
++                    raise ValueError(f"duplicate official embedded module: {name}")
++                modules[name] = image[start:offset+200]
++                break
++    return modules
++
++
++def official_modules(archive, expected_manifest_sha256, project_public_key):
++    root = bytes.fromhex(Path(project_public_key).read_text(encoding="ascii").split()[0])
++    if not re.fullmatch(r"[a-f0-9]{64}", expected_manifest_sha256):
++        raise ValueError("pin the official source manifest SHA-256")
++    with zipfile.ZipFile(archive) as source:
++        def read(name, max_bytes):
++            choices = [item for item in source.infolist() if item.filename == name]
++            if len(choices) != 1 or not 0 < choices[0].file_size <= max_bytes:
++                raise ValueError(f"invalid official source asset: {name}")
++            return source.read(choices[0])
++        manifest = read("firmware.json", 16384)
++        if hashlib.sha256(manifest).hexdigest() != expected_manifest_sha256:
++            raise ValueError("official source manifest digest mismatch")
++        verify_system_signature(manifest, read("firmware.json.sig", 200), root)
++        data = json.loads(manifest)
++        if data.get("format") != 0 or data.get("simulator_only") is not None:
++            raise ValueError("source must be an ordinary production-trusted Studio package")
++        descriptor = data["images"]["studio-s3"]
++        image = read("firmware-studio-s3.bin", 16 * 1024 * 1024)
++        if (descriptor.get("partitions") != "arclet_16mb_fs" or descriptor.get("size") != len(image)
++                or descriptor.get("sha512") != hashlib.sha512(image).hexdigest()):
++            raise ValueError("official source image digest mismatch")
++    modules = extract_signed_modules(image, root)
++    if "os-selftest" not in modules:
++        raise ValueError("official source missing verified self-test module")
++    return modules
