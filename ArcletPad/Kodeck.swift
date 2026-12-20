@@ -147,3 +147,11 @@ struct KodeckControlTracker<TouchID: Hashable> {
 
     mutating func reset() { owners.removeAll(); thumb = .zero }
 }
+
+enum StudioS3RTCSeed {
+    static func loader(seconds: Double) -> String? {
+        guard (1_700_000_000...4_102_444_800).contains(seconds) else { return nil }
+        let word = (UInt64(0x41525443) << 32) | UInt64(seconds)
+        return "loader,addr=0x20030008,data=0x" + String(word, radix: 16) + ",data-len=8,data-be=off"
+    }
+}
