@@ -186,10 +186,12 @@ private struct BootLogSheet: UIViewControllerRepresentable {
 
 struct ConsoleView: View {
     @AppStorage("showPerformanceOverlay") private var showPerformanceOverlay = false
+    @AppStorage("bootNetworkDiagnosticGuest") private var bootNetworkDiagnosticGuest = false
     @State private var requestedLaunch = false
     @State private var shareLog: BootLogShare?
     @State private var logUnavailable = false
     @State private var resetUnavailable = false
+    @State private var diagnosticRelaunch = false
     @StateObject private var panel = KodeckPanel()
     @Environment(\.scenePhase) private var phase
     private let frameTick = Timer.publish(every: 1.0 / 60.0, on: .main, in: .common).autoconnect()
@@ -215,6 +217,12 @@ struct ConsoleView: View {
                         if !panel.reset() { resetUnavailable = true }
                     } label: { Label("Reset", systemImage: "arrow.clockwise") }
                     Toggle("Performance Overlay", isOn: $showPerformanceOverlay)
+                    Button {
+                        bootNetworkDiagnosticGuest.toggle()
+                        diagnosticRelaunch = true
+                    } label: {
+                        Label(bootNetworkDiagnosticGuest ? "Use Regular Guest on Next Launch" : "Use Network Diagnostic Guest on Next Launch", systemImage: "network")
+                    }
                 } label: {
                     HStack(spacing: 5) {
                         Text("ARCLET  /  KODECK")
@@ -240,6 +248,13 @@ struct ConsoleView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text("The virtual console hasn't started. Close and reopen Arclet to retry startup.")
+        }
+        .alert("Reopen Arclet to switch guests", isPresented: $diagnosticRelaunch) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(bootNetworkDiagnosticGuest
+                 ? "Fully close and reopen Arclet. The diagnostic guest starts from the bundled firmware on a separate disk. Your regular saves stay untouched."
+                 : "Fully close and reopen Arclet to return to your regular guest and saves.")
         }
         .onChange(of: phase) { newPhase in
             if requestedLaunch { panel.active(newPhase == .active) }
@@ -783,11 +798,13 @@ private final class ArcletNative: @unchecked Sendable {
 
     nonisolated private static func guestArguments(progress: @Sendable (BootPhase) -> Void) async throws -> [String] {
         let fm = FileManager.default
+        let diagnostic = UserDefaults.standard.bool(forKey: "bootNetworkDiagnosticGuest")
+        ArcletBootLog.shared.write(diagnostic ? "Guest storage: network diagnostic (separate disk)" : "Guest storage: regular")
         // The pre-unified Kodeck alpha used a different target and update channel.
         // Leave its flash and saves intact; the Studio S3 guest owns a separate disk
         // and keeps it across app updates and ordinary starts.
         let base = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                              appropriateFor: nil, create: true).appendingPathComponent("StudioS3", isDirectory: true)
+                              appropriateFor: nil, create: true).appendingPathComponent(diagnostic ? "StudioS3Diagnostic" : "StudioS3", isDirectory: true)
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
         let flash = base.appendingPathComponent("flash.bin")
         let efuse = base.appendingPathComponent("efuse.bin")
@@ -812,7 +829,7 @@ private final class ArcletNative: @unchecked Sendable {
         }
         let rom = try await preparedROM(in: base, progress: progress)
         func escaped(_ url: URL) -> String { url.path.replacingOccurrences(of: ",", with: ",,") }
-        var args = ["arclet-qemu", "-L", rom.deletingLastPathComponent().path,
+        return ["arclet-qemu", "-L", rom.deletingLastPathComponent().path,
                 "-M", "esp32s3", "-m", "8M",
                 "-global", "ssi_psram.is_octal=true",
                 "-nic", "user,model=open_eth", "-display", "none", "-monitor", "none",
@@ -821,11 +838,7 @@ private final class ArcletNative: @unchecked Sendable {
                 "-drive", "file=\(escaped(efuse)),if=none,format=raw,id=efuse",
                 "-global", "driver=nvram.esp32s3.efuse,property=drive,value=efuse",
                 "-global", "driver=timer.esp32s3.timg,property=wdt_disable,value=true",
-                "-device", "loader,addr=0x20030000,data=0x41430050,data-len=4"]
-        if let utc = StudioS3RTCSeed.loader(seconds: Date().timeIntervalSince1970) {
-            args += ["-device", utc]
-        }
-        return args + ["-no-reboot"]
+                "-device", "loader,addr=0x20030000,data=0x41430050,data-len=4", "-no-reboot"]
     }
 }
 #endif
