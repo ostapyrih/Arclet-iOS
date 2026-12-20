@@ -214,6 +214,11 @@ jobs:
           }
 
           ''' + anchor)
+          # ESP32 UART drops its TX FIFO without invoking chr_write when the
+          # frontend's backend is not open. Open this one private route only.
+          anchor = '    *be_opened = false;'
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, '    *be_opened = !g_strcmp0(chr->label, "arclet_input");')
           anchor = '    cc->open = null_chr_open;'
           assert s.count(anchor) == 1
           p.write_text(s.replace(anchor, anchor + '\n    cc->chr_write = arclet_null_write;'))
@@ -446,6 +451,7 @@ jobs:
           /* SPDX-License-Identifier: GPL-2.0-or-later */
           #include "qemu/osdep.h"
           #include "chardev/char.h"
+          #include "chardev/char-fe.h"
           #include "exec/cpu-common.h"
           #include "qemu-main.h"
           #include "qemu/timer.h"
@@ -462,13 +468,52 @@ jobs:
           extern ArcletBootTraceFn arclet_ios_boot_trace;
           extern ArcletBootTraceFn arclet_ios_boot_error_trace;
           void arclet_ios_uart_diagnostic(const uint8_t *, size_t);
+          static const uint8_t arclet_transport_probe[] = "arclet-host-uart-probe";
+          static int arclet_probe_pending, arclet_probe_seen;
+          static bool arclet_uart_seen, arclet_netdiag_seen;
+
+          static void arclet_ios_guest_netdiag(const char *event)
+          {
+              if (!arclet_netdiag_seen) {
+                  arclet_netdiag_seen = true;
+                  arclet_ios_boot_trace("First allowlisted guest network checkpoint received");
+              }
+              arclet_ios_boot_trace(event);
+          }
 
           void arclet_ios_uart_diagnostic(const uint8_t *data, size_t count)
           {
               /* This chardev writes under the QEMU per-device write lock. */
               static ArcletNetDiag state;
+              if (qatomic_read(&arclet_probe_pending) &&
+                  count == sizeof(arclet_transport_probe) - 1 &&
+                  memcmp(data, arclet_transport_probe, count) == 0) {
+                  qatomic_set(&arclet_probe_seen, 1);
+                  return;
+              }
               if (arclet_ios_boot_trace) {
-                  arclet_netdiag_feed(&state, data, count, arclet_ios_boot_trace);
+                  if (!arclet_uart_seen) {
+                      arclet_uart_seen = true;
+                      arclet_ios_boot_trace("First guest UART data received (raw data discarded)");
+                  }
+                  arclet_netdiag_feed(&state, data, count, arclet_ios_guest_netdiag);
+              }
+          }
+
+          static void arclet_ios_check_uart_transport(ArcletBootTraceFn trace)
+          {
+              Chardev *serial = qemu_chr_find("arclet_input");
+              if (!serial || !serial->be || !qemu_chr_fe_backend_open(serial->be)) {
+                  if (trace) { trace("Guest UART self-test FAILED: backend not open"); }
+                  return;
+              }
+              qatomic_set(&arclet_probe_pending, 1);
+              int n = qemu_chr_write(serial, arclet_transport_probe, sizeof(arclet_transport_probe) - 1, true);
+              qatomic_set(&arclet_probe_pending, 0);
+              if (trace) {
+                  trace(n == sizeof(arclet_transport_probe) - 1 && qatomic_read(&arclet_probe_seen)
+                        ? "Guest UART self-test passed: frontend open and native callback reached"
+                        : "Guest UART self-test FAILED: native callback not reached");
               }
           }
           static ArcletFrameFn on_frame;
@@ -604,6 +649,7 @@ jobs:
               if (trace) { trace("Enter qemu_init"); }
               qatomic_set(&arclet_ios_boot_error_trace, error_trace);
               qemu_init(argc, argv);
+              arclet_ios_check_uart_transport(trace);
               qatomic_set(&arclet_ios_boot_error_trace, NULL);
               if (trace) { trace("qemu_init returned; arming frame timer"); }
               g_atomic_int_set(&boot_stage, 2);
