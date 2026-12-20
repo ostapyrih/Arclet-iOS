@@ -117,6 +117,47 @@ jobs:
 
           '''
           p.write_text(s.replace(old, embed + old))
+          import re
+          p = Path('../system/vl.c')
+          s = p.read_text()
+          anchor = 'void qmp_x_exit_preconfig(Error **errp)'
+          assert s.count(anchor) == 1, p
+          # A fixed-label callback (no paths, arguments or guest data); unset in desktop QEMU.
+          trace = '''void (*arclet_ios_boot_trace)(const char *);
+          static void arclet_ios_trace_step(const char *step)
+          {
+              if (arclet_ios_boot_trace) {
+                  arclet_ios_boot_trace(step);
+              }
+          }
+
+          '''
+          s = s.replace(anchor, trace + anchor)
+          for statement, label in [
+              ('module_call_init(MODULE_INIT_OPTS);', 'Register option modules'),
+              ('qemu_init_exec_dir(argv[0]);', 'Resolve executable directory'),
+              ('os_setup_limits();', 'Set OS process limits'),
+              ('qemu_init_arch_modules();', 'Initialize architecture modules'),
+              ('qemu_init_subsystems();', 'Initialize QEMU subsystems'),
+              ('if (!trace_init_backends()) {', 'Initialize tracing backends'),
+              ('qemu_init_main_loop(&error_fatal);', 'Initialize QEMU main loop'),
+              ('cpu_timers_init();', 'Initialize CPU timers'),
+              ('qemu_create_machine(machine_opts_dict);', 'Create emulated machine'),
+              ('qemu_create_early_backends();', 'Create early backends'),
+              ('configure_accelerators(argv[0]);', 'Configure CPU interpreter'),
+              ('qemu_create_late_backends();', 'Create late backends'),
+              ('qmp_x_exit_preconfig(&error_fatal);', 'Start machine setup'),
+              ('qemu_init_board();', 'Initialize ESP32-S3 board'),
+              ('qemu_create_cli_devices();', 'Create virtual devices'),
+              ('if (!qemu_machine_creation_done(errp)) {', 'Finalize emulated machine'),
+              ('qemu_init_displays();', 'Initialize displays'),
+              ('os_setup_post();', 'Finish post-initialization OS setup'),
+          ]:
+              regex = r'^([ \t]+)' + re.escape(statement) + r'(?=\n)'
+              s, count = re.subn(regex, lambda m: m[1] + f'arclet_ios_trace_step("{label}");\n' + m[0],
+                                 s, flags=re.MULTILINE)
+              assert count == 1, statement
+          p.write_text(s)
           Path('../system/arclet-ios-entry.c').write_text('''
           /* SPDX-License-Identifier: GPL-2.0-or-later */
           #include "qemu/osdep.h"
@@ -132,6 +173,8 @@ jobs:
           #define UART_CAPACITY 256
 
           typedef void (*ArcletFrameFn)(const uint8_t *, size_t, void *);
+          typedef void (*ArcletBootTraceFn)(const char *);
+          extern ArcletBootTraceFn arclet_ios_boot_trace;
           static ArcletFrameFn on_frame;
           static void *callback_context;
           static QEMUTimer *poll_timer;
@@ -150,7 +193,7 @@ jobs:
           __attribute__((visibility("default")))
           int arclet_qemu_boot_stage(void);
           __attribute__((visibility("default")))
-          int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, void *ctx);
+          int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, ArcletBootTraceFn trace, void *ctx);
 
           int arclet_qemu_boot_stage(void)
           {
@@ -233,7 +276,7 @@ jobs:
           }
           int (*qemu_main)(void) = qemu_default_main;
 
-          int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, void *ctx)
+          int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, ArcletBootTraceFn trace, void *ctx)
           {
               if (!g_atomic_int_compare_and_exchange(&launched, 0, 1)) {
                   return 2;
@@ -241,7 +284,10 @@ jobs:
               on_frame = cb;
               callback_context = ctx;
               g_atomic_int_set(&boot_stage, 1);
+              arclet_ios_boot_trace = trace;
+              if (trace) { trace("Enter qemu_init"); }
               qemu_init(argc, argv);
+              if (trace) { trace("qemu_init returned; arming frame timer"); }
               g_atomic_int_set(&boot_stage, 2);
               poll_timer = timer_new_ms(QEMU_CLOCK_REALTIME, poll_guest, NULL);
               timer_mod(poll_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
@@ -351,7 +397,8 @@ jobs:
           #include <stddef.h>
           #include <stdint.h>
           typedef void (*ArcletFrameFn)(const uint8_t *, size_t, void *);
-          int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, void *ctx);
+          typedef void (*ArcletBootTraceFn)(const char *);
+          int arclet_qemu_run(int argc, char **argv, ArcletFrameFn cb, ArcletBootTraceFn trace, void *ctx);
           size_t arclet_qemu_uart(const uint8_t *bytes, size_t count);
           void arclet_qemu_pause(int pause);
           int arclet_qemu_boot_stage(void);
@@ -401,6 +448,8 @@ jobs:
           /usr/bin/unzip -q "$IPA" -d "$STAGE/verified"
           PACKED="$STAGE/verified/Payload/ArcletPad.app"
           test -f "$PACKED/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName' "$PACKED/Info.plist")" = AppIcon
+          test -n "$(find "$PACKED" -maxdepth 1 -type f -name 'AppIcon*60x60*@2x.png' -print -quit)"
           test -x "$PACKED/ArcletPad"
           test -x "$PACKED/Frameworks/ArcletQemu.framework/ArcletQemu"
           find "$PACKED/Frameworks" -maxdepth 1 -name 'libslirp*.framework' -print | grep libslirp

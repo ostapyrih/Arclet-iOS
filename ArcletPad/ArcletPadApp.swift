@@ -86,7 +86,79 @@ import Darwin
     var body: some Scene { WindowGroup { ConsoleView() } }
 }
 
+
+private final class ArcletBootLog: @unchecked Sendable {
+    static let shared = ArcletBootLog()
+    private let lock = NSLock()
+    private let limit: UInt64 = 65_536
+    private var current: URL?
+    private var origin: UInt64 = 0
+
+    func begin() {
+        lock.lock()
+        defer { lock.unlock() }
+        current = nil
+        origin = DispatchTime.now().uptimeNanoseconds
+        do {
+            let fm = FileManager.default
+            let folder = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                    appropriateFor: nil, create: true)
+            let url = folder.appendingPathComponent("Arclet-Boot.txt")
+            let previous = folder.appendingPathComponent("Arclet-Boot-Previous.txt")
+            if fm.fileExists(atPath: url.path) {
+                try? fm.removeItem(at: previous)
+                try fm.moveItem(at: url, to: previous)
+            }
+            try Data().write(to: url, options: .atomic)
+            current = url
+        } catch { }
+    }
+
+    func write(_ message: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let current, let handle = try? FileHandle(forWritingTo: current) else { return }
+        defer { try? handle.close() }
+        do {
+            let ms = (DispatchTime.now().uptimeNanoseconds - origin) / 1_000_000
+            let line = Data("+\(ms)ms  \(message.prefix(256))\n".utf8)
+            guard try handle.seekToEnd() + UInt64(line.count) <= limit else { return }
+            try handle.write(contentsOf: line)
+            try handle.synchronize()
+        } catch { /* Diagnostics cannot stop the emulator. */ }
+    }
+
+    func snapshot() throws -> URL {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let current else { throw CocoaError(.fileNoSuchFile) }
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent("Arclet-Boot-Share.txt")
+        let previous = current.deletingLastPathComponent().appendingPathComponent("Arclet-Boot-Previous.txt")
+        var data = try Data(contentsOf: current)
+        if let prior = try? Data(contentsOf: previous), !prior.isEmpty, prior.count <= Int(limit) {
+            data.append(Data("\n--- Previous launch ---\n".utf8))
+            data.append(prior)
+        }
+        try data.write(to: destination, options: .atomic)
+        return destination
+    }
+}
+
+private struct BootLogShare: Identifiable {
+    let url: URL
+    var id: URL { url }
+}
+private struct BootLogSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
 struct ConsoleView: View {
+    @State private var shareLog: BootLogShare?
+    @State private var logUnavailable = false
     @StateObject private var panel = KodeckPanel()
     @Environment(\.scenePhase) private var phase
     private let tick = Timer.publish(every: 0.065, on: .main, in: .common).autoconnect()
@@ -104,10 +176,25 @@ struct ConsoleView: View {
                 KodeckTouchSurface(layout: layout, enabled: phase == .active,
                                    update: panel.updateControls, activate: panel.activateButton)
                     .frame(width: frame.size.width, height: frame.size.height)
+                if panel.image == nil {
+                    Button("Share Log") {
+                        do { shareLog = BootLogShare(url: try ArcletBootLog.shared.snapshot()) }
+                        catch { logUnavailable = true }
+                    }
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundColor(mint)
+                    .frame(minWidth: 88, minHeight: 44)
+                    .contentShape(Rectangle())
+                    .position(x: layout.screen.midX, y: layout.screen.maxY - 22)
+                }
             }
         }
         .background(Color(red: 0.06, green: 0.09, blue: 0.12).ignoresSafeArea())
         .preferredColorScheme(.dark)
+        .sheet(item: $shareLog) { BootLogSheet(url: $0.url) }
+        .alert("Boot log unavailable", isPresented: $logUnavailable) {
+            Button("OK", role: .cancel) {}
+        }
         .task(id: phase) {
             panel.startEmbeddedGuest()
             panel.active(phase == .active)
@@ -123,7 +210,7 @@ struct ConsoleView: View {
                 Image(decorative: image, scale: 1).resizable().interpolation(.none)
             } else {
                 Text(panel.status).font(.system(.caption2, design: .monospaced))
-                    .multilineTextAlignment(.center).foregroundColor(.secondary).padding(5)
+                    .multilineTextAlignment(.center).foregroundColor(.secondary).padding(5).padding(.bottom, 28)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8)).accessibilityLabel("Kodeck display")
@@ -292,6 +379,11 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
     Unmanaged<FrameMailbox>.fromOpaque(context).takeUnretainedValue().offer(bytes, count: count)
 }
 
+private func receiveBootTrace(_ text: UnsafePointer<CChar>?) {
+    guard let text else { return }
+    ArcletBootLog.shared.write("QEMU: " + String(cString: text))
+}
+
 @MainActor private final class EmbeddedKodeckEngine: KodeckEngine {
     static let shared = EmbeddedKodeckEngine()
     private let mailbox = FrameMailbox()
@@ -303,6 +395,7 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
     }
     private var started = false
     private var startupFinished = false
+    private var loggedStall = false
     private var bootPhase = BootPhase.local
     private var guestDispatchedAt: UInt64?
     private var startupWatchdog: Task<Void, Never>?
@@ -312,7 +405,8 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
 
     func takeFrame() -> Data? {
         let frame = mailbox.take()
-        if frame != nil {
+        if frame != nil && !startupFinished {
+            ArcletBootLog.shared.write("First nonblank framebuffer received")
             startupFinished = true
             startupWatchdog?.cancel()
             startupWatchdog = nil
@@ -323,6 +417,7 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
     private func stage(_ phase: BootPhase) {
         guard !startupFinished, guestDispatchedAt == nil else { return }
         bootPhase = phase
+        ArcletBootLog.shared.write(phase.rawValue)
         onStatus?(phase.rawValue)
     }
 
@@ -355,11 +450,19 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
                     case 4: step = "Waiting for the first visible frame"
                     default: step = "Starting the emulator thread"
                     }
+                    if elapsed >= 45 && !self.loggedStall {
+                        self.loggedStall = true
+                        ArcletBootLog.shared.write("Watchdog: \(step) stalled after \(elapsed)s")
+                    }
                     self.onStatus?(elapsed >= 45
                         ? "Startup stalled: \(step) (\(elapsed)s). Reopen to retry."
                         : "\(step) (\(elapsed)s)")
                 } else {
                     let elapsed = (now - start) / 1_000_000_000
+                    if elapsed >= 75 && !self.loggedStall {
+                        self.loggedStall = true
+                        ArcletBootLog.shared.write("Watchdog: \(self.bootPhase.rawValue) stalled after \(elapsed)s")
+                    }
                     self.onStatus?(elapsed >= 75
                         ? "Startup stalled: \(self.bootPhase.rawValue) (\(elapsed)s). Reopen to retry."
                         : "\(self.bootPhase.rawValue) (\(elapsed)s)")
@@ -376,6 +479,10 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
         arclet_qemu_pause(0)
         guard !started else { return }
         started = true
+        ArcletBootLog.shared.begin()
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        ArcletBootLog.shared.write("Arclet \(version) (\(build)); iOS \(UIDevice.current.systemVersion)")
         stage(.local)
         watchStartup(from: DispatchTime.now().uptimeNanoseconds)
         let box = mailbox
@@ -387,20 +494,25 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
                 }
                 await MainActor.run {
                     self?.guestDispatchedAt = DispatchTime.now().uptimeNanoseconds
+                    ArcletBootLog.shared.write("Dispatching QEMU to emulator queue")
                     self?.onStatus?("Starting the emulator thread")
                 }
                 queue.async { [weak self] in
                     let message: String
                     do {
                         let result = try Self.runGuest(arguments, mailbox: box)
+                        ArcletBootLog.shared.write("QEMU returned status \(result)")
                         message = "Arclet stopped (\(result)). Reopen the app to start again."
                     } catch {
+                        let errorCode = error as NSError
+                        ArcletBootLog.shared.write("Native start failed (\(errorCode.domain) \(errorCode.code))")
                         message = "Could not start Arclet: \(error.localizedDescription). Reopen to retry."
                     }
                     DispatchQueue.main.async { self?.failed(message) }
                 }
             } catch {
                 let reason = error as NSError
+                ArcletBootLog.shared.write("Preparing guest failed (\(reason.domain) \(reason.code))")
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.failed("\(self.bootPhase.rawValue) failed (\(reason.domain) \(reason.code)): \(reason.localizedDescription). Reopen to retry.")
@@ -423,7 +535,7 @@ private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
             argv.forEach { free($0) }
         }
         return argv.withUnsafeMutableBufferPointer {
-            arclet_qemu_run(argc, $0.baseAddress, receiveGuestFrame, ctx.toOpaque())
+            arclet_qemu_run(argc, $0.baseAddress, receiveGuestFrame, receiveBootTrace, ctx.toOpaque())
         }
     }
 
