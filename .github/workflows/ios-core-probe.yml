@@ -2,6 +2,15 @@ name: iOS ARM64 emulator-core compile probe
 
 on:
   workflow_dispatch:
+    inputs:
+      diagnostic_artifact_id:
+        description: Optional signed package artifact ID from ostapyrih/Arclet Actions
+        type: string
+        required: false
+      diagnostic_manifest_sha256:
+        description: Exact SHA-256 of the diagnostic firmware.json
+        type: string
+        required: false
   push:
     branches: [main, ios-alpha11-netdiag]
     paths:
@@ -56,6 +65,44 @@ jobs:
         run: |
           python3 tools/stage-studio-factory.py --openssl "$(brew --prefix openssl@3)/bin/openssl" \
             --output "$RUNNER_TEMP/studio-s3-factory.bin"
+      - name: Verify the optional signed diagnostic package
+        if: ${{ inputs.diagnostic_artifact_id != '' || inputs.diagnostic_manifest_sha256 != '' }}
+        working-directory: arclet-ios-source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ inputs.diagnostic_artifact_id }}
+          MANIFEST_SHA256: ${{ inputs.diagnostic_manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$MANIFEST_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]
+          API="https://api.github.com/repos/ostapyrih/Arclet/actions/artifacts/${ARTIFACT_ID}"
+          META="$RUNNER_TEMP/diagnostic-artifact.json"
+          ARCHIVE="$RUNNER_TEMP/diagnostic-package.zip"
+          # The repository-scoped read-only token is not forwarded to a redirected host.
+          curl -fsS --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$API" -o "$META"
+          python3 - "$META" "$ARTIFACT_ID" <<'PY'
+          import json, sys
+          from pathlib import Path
+          artifact = json.loads(Path(sys.argv[1]).read_bytes())
+          if str(artifact["id"]) != sys.argv[2] or artifact["expired"] or artifact["name"] != "studio-s3-signed-release":
+              raise SystemExit("Unexpected or expired Arclet Actions diagnostic package")
+          if not 0 < artifact["size_in_bytes"] <= 32 * 1024 * 1024:
+              raise SystemExit("Invalid Arclet Actions diagnostic package size")
+          print("Diagnostic package Actions run:", artifact["workflow_run"]["id"])
+          PY
+          curl -fsSL --retry 2 --max-filesize 33554432 -H "Authorization: Bearer $GH_TOKEN" "$API/zip" -o "$ARCHIVE"
+          python3 - "$META" "$ARCHIVE" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          metadata = json.loads(Path(sys.argv[1]).read_bytes())
+          digest = metadata.get("digest")
+          if digest and digest != "sha256:" + hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest():
+              raise SystemExit("Arclet Actions diagnostic archive digest mismatch")
+          PY
+          python3 tools/stage-studio-factory.py --openssl "$(brew --prefix openssl@3)/bin/openssl" \
+            --archive "$ARCHIVE" --manifest-sha256 "$MANIFEST_SHA256" \
+            --output "$RUNNER_TEMP/studio-s3-diagnostic-factory.bin"
       - name: Stage pinned iOS dependencies for the compile probe
         env:
           GH_TOKEN: ${{ github.token }}
@@ -684,6 +731,10 @@ jobs:
           ditto "$FRAMEWORKS" "$APP/Frameworks"
           cp "$RUNNER_TEMP/studio-s3-factory.bin" "$APP/studio-s3-factory.bin"
           test -s "$APP/studio-s3-factory.bin"
+          if [[ -f "$RUNNER_TEMP/studio-s3-diagnostic-factory.bin" ]]; then
+            cp "$RUNNER_TEMP/studio-s3-diagnostic-factory.bin" "$APP/studio-s3-diagnostic-factory.bin"
+            test -s "$APP/studio-s3-diagnostic-factory.bin"
+          fi
           echo "iOS 15 test app includes the signed release channel Studio S3 factory and embedded runtime frameworks."
       - name: Package and verify unsigned iPhoneOS IPA
         run: |
@@ -710,6 +761,11 @@ jobs:
           diff -qr "$APP/Frameworks" "$PACKED/Frameworks"
           test -s "$PACKED/studio-s3-factory.bin"
           cmp "$APP/studio-s3-factory.bin" "$PACKED/studio-s3-factory.bin"
+          if [[ -f "$RUNNER_TEMP/studio-s3-diagnostic-factory.bin" ]]; then
+            cmp "$RUNNER_TEMP/studio-s3-diagnostic-factory.bin" "$PACKED/studio-s3-diagnostic-factory.bin"
+          else
+            test ! -e "$PACKED/studio-s3-diagnostic-factory.bin"
+          fi
           echo 'Unsigned iPhoneOS IPA: ordinary iOS installation requires signing and provisioning.'
       - name: Upload unsigned IPA to the private Actions run
         uses: actions/upload-artifact@v4
