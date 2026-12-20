@@ -289,9 +289,10 @@ jobs:
           p.write_text(s)
           p = Path('../util/error-report.c')
           s = p.read_text()
-          old = 'static void vreport(report_type type, const char *fmt, va_list ap)\n{\n    gchar *timestr;'
+          old = 'G_GNUC_PRINTF(2, 0)\nstatic void vreport(report_type type, const char *fmt, va_list ap)\n{\n    gchar *timestr;'
           assert s.count(old) == 1, p
           new = '''void (*arclet_ios_boot_error_trace)(const char *);
+          G_GNUC_PRINTF(2, 0)
           static void vreport(report_type type, const char *fmt, va_list ap)
           {
               gchar *timestr;
