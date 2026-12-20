@@ -158,6 +158,56 @@ jobs:
                                  s, flags=re.MULTILINE)
               assert count == 1, statement
           p.write_text(s)
+          # Resolve the startup stall reported at qemu_init_subsystems on a phone.
+          # Fixed labels only, including the individual operations of CPU-loop setup.
+          for fn, anchor, checkpoints in [
+              ('../system/runstate.c', 'void qemu_init_subsystems(void)', [
+                  ('os_set_line_buffering();', 'Configure standard stream buffering'),
+                  ('module_call_init(MODULE_INIT_TRACE);', 'Register trace modules'),
+                  ('qemu_init_cpu_list();', 'Initialize CPU list'),
+                  ('qemu_init_cpu_loop();', 'Initialize CPU loop'),
+                  ('bql_lock();', 'Acquire Big QEMU Lock'),
+                  ('atexit(qemu_run_exit_notifiers);', 'Register exit notifiers'),
+                  ('module_call_init(MODULE_INIT_QOM);', 'Register QEMU object types'),
+                  ('module_call_init(MODULE_INIT_MIGRATION);', 'Register migration modules'),
+                  ('runstate_init();', 'Initialize run state'),
+                  ('precopy_infrastructure_init();', 'Initialize precopy infrastructure'),
+                  ('postcopy_infrastructure_init();', 'Initialize postcopy infrastructure'),
+                  ('monitor_init_globals();', 'Initialize monitor globals'),
+                  ('if (qcrypto_init(&err) < 0) {', 'Initialize system services'),
+                  ('os_setup_early_signal_handling();', 'Set up host signal handling'),
+                  ('bdrv_init_with_whitelist();', 'Register block drivers'),
+                  ('socket_init();', 'Initialize sockets'),
+              ]),
+              ('../system/cpus.c', 'void qemu_init_cpu_loop(void)', [
+                  ('qemu_init_sigbus();', 'Install CPU bus-error handler'),
+                  ('qemu_cond_init(&qemu_cpu_cond);', 'Initialize CPU condition'),
+                  ('qemu_cond_init(&qemu_pause_cond);', 'Initialize pause condition'),
+                  ('qemu_mutex_init(&bql);', 'Initialize Big QEMU Lock'),
+                  ('qemu_thread_get_self(&io_thread);', 'Identify I/O thread'),
+              ]),
+          ]:
+              p = Path(fn)
+              s = p.read_text()
+              assert s.count(anchor) == 1, fn
+              a = s.index(anchor)
+              end = s.index('\n}', a)
+              body = s[a:end]
+              for statement, label in checkpoints:
+                  regex = r'^([ \t]+)' + re.escape(statement) + r'(?=\n|$)'
+                  body, count = re.subn(regex, lambda m: m[1] + f'arclet_ios_trace_step("{label}");\n' + m[0],
+                                        body, flags=re.MULTILINE)
+                  assert count == 1, (fn, statement)
+              trace = '''extern void (*arclet_ios_boot_trace)(const char *);
+          static void arclet_ios_trace_step(const char *step)
+          {
+              if (arclet_ios_boot_trace) {
+                  arclet_ios_boot_trace(step);
+              }
+          }
+
+          '''
+              p.write_text(s[:a] + trace + body + s[end:])
           Path('../system/arclet-ios-entry.c').write_text('''
           /* SPDX-License-Identifier: GPL-2.0-or-later */
           #include "qemu/osdep.h"
@@ -181,7 +231,7 @@ jobs:
           static GMutex uart_lock;
           static uint8_t uart[UART_CAPACITY];
           static size_t read_index, write_index;
-          static gint launched, paused_wanted, boot_stage;
+          static gint launched, paused_wanted, boot_stage, reset_wanted;
           static uint8_t frame[KODECK_FRAME_BYTES];
           static uint8_t sent_frame[KODECK_FRAME_BYTES];
           static bool has_frame;
@@ -190,6 +240,8 @@ jobs:
           size_t arclet_qemu_uart(const uint8_t *bytes, size_t count);
           __attribute__((visibility("default")))
           void arclet_qemu_pause(int pause);
+          __attribute__((visibility("default")))
+          int arclet_qemu_request_reset(void);
           __attribute__((visibility("default")))
           int arclet_qemu_boot_stage(void);
           __attribute__((visibility("default")))
@@ -225,6 +277,15 @@ jobs:
               }
           }
 
+          int arclet_qemu_request_reset(void)
+          {
+              if (g_atomic_int_get(&boot_stage) < 3) {
+                  return 0;
+              }
+              g_atomic_int_set(&reset_wanted, 1);
+              return 1;
+          }
+
           static void poll_guest(void *unused)
           {
               Chardev *serial;
@@ -242,6 +303,14 @@ jobs:
                   vm_start();
               }
               g_atomic_int_set(&boot_stage, 4);
+              if (g_atomic_int_compare_and_exchange(&reset_wanted, 1, 0)) {
+                  g_mutex_lock(&uart_lock);
+                  read_index = write_index;
+                  g_mutex_unlock(&uart_lock);
+                  if (arclet_ios_boot_trace) { arclet_ios_boot_trace("Resetting virtual console"); }
+                  qemu_system_reset_request(SHUTDOWN_CAUSE_HOST_QMP_SYSTEM_RESET);
+                  goto rearm;
+              }
               serial = qemu_chr_find("arclet_input");
               if (serial != NULL) {
                   int window = MIN(qemu_chr_be_can_write(serial), (int)sizeof(pending));
@@ -310,7 +379,7 @@ jobs:
           grep -Eq 'platform[[:space:]]+IOS' platform.txt
           grep -Eq 'minos[[:space:]]+15\.0' platform.txt
           xcrun nm -gU libarclet-qemu-ios.dylib > symbols.txt
-          for export in run uart pause boot_stage; do grep -Eq " _arclet_qemu_${export}\$" symbols.txt; done
+          for export in run uart pause boot_stage request_reset; do grep -Eq " _arclet_qemu_${export}\$" symbols.txt; done
           xcrun otool -L libarclet-qemu-ios.dylib
       - name: Stage and validate iOS embedded frameworks
         run: |
@@ -402,6 +471,7 @@ jobs:
           size_t arclet_qemu_uart(const uint8_t *bytes, size_t count);
           void arclet_qemu_pause(int pause);
           int arclet_qemu_boot_stage(void);
+          int arclet_qemu_request_reset(void);
           HEADER
           cat >"$QEMU/Modules/module.modulemap" <<'MODULE'
           framework module ArcletQemu {

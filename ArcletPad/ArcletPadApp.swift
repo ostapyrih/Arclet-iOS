@@ -17,6 +17,7 @@ import Darwin
     func writeUART(_ bytes: [UInt8])
     func pause()
     func resume()
+    func reset() -> Bool
     func takeFrame() -> Data?
 }
 
@@ -25,6 +26,9 @@ import Darwin
     @Published private(set) var held: Set<KodeckKey> = []
     @Published private(set) var thumb: CGPoint = .zero
     @Published private(set) var status = "Emulator core not linked"
+    @Published private(set) var displayUpdatesPerSecond = 0.0
+    private var displaySamples = 0
+    private var displaySampleStart = DispatchTime.now().uptimeNanoseconds
     private var input = KodeckInput()
     private var engine: KodeckEngine?
 
@@ -49,6 +53,12 @@ import Darwin
         if !added.isEmpty { engine?.writeUART(added) }
     }
 
+    func reset() -> Bool {
+        guard engine?.reset() == true else { return false }
+        clear()
+        return true
+    }
+
     func activateButton(_ key: KodeckKey) {
         // VoiceOver activation sends one pulse without releasing other held controls.
         engine?.writeUART([key.rawValue])
@@ -56,13 +66,25 @@ import Darwin
 
     func pulse() {
         if let frame = engine?.takeFrame() { draw(frame) }
+        let t = DispatchTime.now().uptimeNanoseconds
+        let elapsed = t - displaySampleStart
+        if elapsed >= 1_000_000_000 {
+            let rate = Double(displaySamples) * 1_000_000_000 / Double(elapsed)
+            if displayUpdatesPerSecond != rate { displayUpdatesPerSecond = rate }
+            displaySampleStart = t
+            displaySamples = 0
+        }
         let bytes = input.pulse
         if !bytes.isEmpty { engine?.writeUART(bytes) }
     }
     func clear() { input.cancel(); held = []; thumb = .zero }
     func active(_ on: Bool) {
-        if on { engine?.resume() }
-        else { clear(); engine?.pause() }
+        if on {
+            displaySampleStart = DispatchTime.now().uptimeNanoseconds
+            displaySamples = 0
+            displayUpdatesPerSecond = 0
+            engine?.resume()
+        } else { clear(); engine?.pause() }
     }
     func startEmbeddedGuest() {
         #if canImport(ArcletQemu)
@@ -79,6 +101,7 @@ import Darwin
                   provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
         else { return }
         image = frame
+        displaySamples += 1
     }
 }
 
@@ -157,8 +180,10 @@ private struct BootLogSheet: UIViewControllerRepresentable {
 }
 
 struct ConsoleView: View {
+    @AppStorage("showPerformanceOverlay") private var showPerformanceOverlay = false
     @State private var shareLog: BootLogShare?
     @State private var logUnavailable = false
+    @State private var resetUnavailable = false
     @StateObject private var panel = KodeckPanel()
     @Environment(\.scenePhase) private var phase
     private let tick = Timer.publish(every: 0.065, on: .main, in: .common).autoconnect()
@@ -168,25 +193,34 @@ struct ConsoleView: View {
         GeometryReader { frame in
             let layout = KodeckControlLayout(size: frame.size)
             ZStack(alignment: .topLeading) {
-                Text("ARCLET  /  KODECK").font(.system(.caption, design: .monospaced).weight(.bold))
-                    .foregroundColor(mint).position(x: frame.size.width / 2, y: 29)
                 screen.frame(width: layout.screen.width, height: layout.screen.height)
                     .position(x: layout.screen.midX, y: layout.screen.midY)
                 artwork(layout).accessibilityHidden(true).allowsHitTesting(false)
                 KodeckTouchSurface(layout: layout, enabled: phase == .active,
                                    update: panel.updateControls, activate: panel.activateButton)
                     .frame(width: frame.size.width, height: frame.size.height)
-                if panel.image == nil {
-                    Button("Share Log") {
+                Menu {
+                    Button {
                         do { shareLog = BootLogShare(url: try ArcletBootLog.shared.snapshot()) }
                         catch { logUnavailable = true }
+                    } label: { Label("Share Log", systemImage: "square.and.arrow.up") }
+                    Button {
+                        if !panel.reset() { resetUnavailable = true }
+                    } label: { Label("Reset", systemImage: "arrow.clockwise") }
+                    Toggle("Performance Overlay", isOn: $showPerformanceOverlay)
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("ARCLET  /  KODECK")
+                            .font(.system(.caption, design: .monospaced).weight(.bold))
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
                     }
-                    .font(.system(.caption, design: .monospaced))
                     .foregroundColor(mint)
-                    .frame(minWidth: 88, minHeight: 44)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
                     .contentShape(Rectangle())
-                    .position(x: layout.screen.midX, y: layout.screen.maxY - 22)
                 }
+                .accessibilityLabel("Arclet Kodeck menu")
+                .position(x: frame.size.width / 2, y: 29)
             }
         }
         .background(Color(red: 0.06, green: 0.09, blue: 0.12).ignoresSafeArea())
@@ -194,6 +228,11 @@ struct ConsoleView: View {
         .sheet(item: $shareLog) { BootLogSheet(url: $0.url) }
         .alert("Boot log unavailable", isPresented: $logUnavailable) {
             Button("OK", role: .cancel) {}
+        }
+        .alert("Reset unavailable", isPresented: $resetUnavailable) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("The virtual console hasn't started. Close and reopen Arclet to retry startup.")
         }
         .task(id: phase) {
             panel.startEmbeddedGuest()
@@ -210,10 +249,21 @@ struct ConsoleView: View {
                 Image(decorative: image, scale: 1).resizable().interpolation(.none)
             } else {
                 Text(panel.status).font(.system(.caption2, design: .monospaced))
-                    .multilineTextAlignment(.center).foregroundColor(.secondary).padding(5).padding(.bottom, 28)
+                    .multilineTextAlignment(.center).foregroundColor(.secondary).padding(5)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8)).accessibilityLabel("Kodeck display")
+        .overlay(alignment: .topLeading) {
+            if showPerformanceOverlay {
+                Text(String(format: "Display updates/s: %.1f", panel.displayUpdatesPerSecond))
+                    .font(.system(.caption2, design: .monospaced))
+                    .padding(5)
+                    .background(Color.black.opacity(0.75))
+                    .foregroundColor(mint)
+                    .padding(4)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     private func artwork(_ layout: KodeckControlLayout) -> some View {
@@ -475,6 +525,11 @@ private func receiveBootTrace(_ text: UnsafePointer<CChar>?) {
         bytes.withUnsafeBufferPointer { _ = arclet_qemu_uart($0.baseAddress, $0.count) }
     }
     func pause() { if started { arclet_qemu_pause(1) } }
+    func reset() -> Bool {
+        guard started, arclet_qemu_request_reset() != 0 else { return false }
+        ArcletBootLog.shared.write("Guest reset requested")
+        return true
+    }
     func resume() {
         arclet_qemu_pause(0)
         guard !started else { return }
