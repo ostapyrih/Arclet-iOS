@@ -18,6 +18,8 @@ GATES = (
     ("system_store", "download_start", 0), ("system_store", "download_end", 200),
     ("system_store", "verify_end", 0), ("system_store", "worker_end", 0),
 )
+QUEUE_WAIT_SECONDS = 30
+QUEUED_GATE = GATES.index(("system_store", "dequeued", 0))
 
 
 def sim(*args, env=None, timeout=120):
@@ -76,6 +78,16 @@ def evaluate(log, digest):
     return gate if accepted or gate < len(GATES) else gate - 1
 
 
+def queue_wait_since(gate, now, since):
+    if gate != QUEUED_GATE:
+        return None
+    if since is None:
+        return now
+    if now - since >= QUEUE_WAIT_SECONDS:
+        raise RuntimeError(f"Store installation remained queued for {QUEUE_WAIT_SECONDS}s")
+    return since
+
+
 def latest_iphone():
     runtimes = json.loads(sim("list", "runtimes", "--json"))["runtimes"]
     devices = json.loads(sim("list", "devicetypes", "--json"))["devicetypes"]
@@ -107,10 +119,12 @@ def run(app, log_output, bundle_id):
         bootlog = container / "Library/Application Support/Arclet-Boot.txt"
         deadline = time.monotonic() + 420
         gate = 0
+        queued_since = None
         while time.monotonic() < deadline:
             if bootlog.exists():
                 data = bootlog.read_text(encoding="utf-8", errors="replace")
                 gate = evaluate(data, digest)
+                queued_since = queue_wait_since(gate, time.monotonic(), queued_since)
                 if gate == len(GATES):
                     print("PASS: real iPhone Simulator booted the expected signed guest, got network, installed and verified Store", flush=True)
                     return

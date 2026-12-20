@@ -42,5 +42,16 @@ class Gates(unittest.TestCase):
         self.assertEqual(module.evaluate(falsely_driven, DIGEST), 0)
 
 
+    def test_only_a_stuck_install_queue_fails_fast(self):
+        q = module.QUEUED_GATE
+        check = module.queue_wait_since
+        self.assertIsNone(check(q - 1, 200, None))  # Catalog wait is separate.
+        started = check(q, 201, None)
+        self.assertEqual(check(q, 230, started), 201)
+        with self.assertRaisesRegex(RuntimeError, "remained queued for 30s"):
+            check(q, 231, started)
+        self.assertIsNone(check(q + 1, 232, started))  # Slow download is separate.
+
+
 if __name__ == "__main__":
     unittest.main()

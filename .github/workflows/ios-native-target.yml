@@ -184,6 +184,8 @@ jobs:
           cd "$SRC"
           git apply --check "$IOS/Tests/Fixtures/studio-s3-lab-source.patch"
           git apply "$IOS/Tests/Fixtures/studio-s3-lab-source.patch"
+          git apply --check "$IOS/Tests/Fixtures/studio-s3-store-boot-priority.patch"
+          git apply "$IOS/Tests/Fixtures/studio-s3-store-boot-priority.patch"
           # Keep the ordinary checkout's moving /stable reference out of this test.
           python3 - "$PLATFORM" <<'PYCODE'
           from pathlib import Path
