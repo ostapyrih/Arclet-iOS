@@ -483,7 +483,8 @@ jobs:
                   }
               }
           rearm:
-              timer_mod(poll_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 32);
+              timer_mod(poll_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME)
+                  + (g_atomic_int_get(&paused_wanted) ? 65000000 : 1000000000LL / 60));
           }
 
           int qemu_default_main(void)
@@ -510,8 +511,8 @@ jobs:
               qatomic_set(&arclet_ios_boot_error_trace, NULL);
               if (trace) { trace("qemu_init returned; arming frame timer"); }
               g_atomic_int_set(&boot_stage, 2);
-              poll_timer = timer_new_ms(QEMU_CLOCK_REALTIME, poll_guest, NULL);
-              timer_mod(poll_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
+              poll_timer = timer_new_ns(QEMU_CLOCK_REALTIME, poll_guest, NULL);
+              timer_mod(poll_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
               return qemu_main();
           }
           ''')

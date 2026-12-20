@@ -63,7 +63,7 @@ import Darwin
         engine?.writeUART([key.rawValue])
     }
 
-    func pulse() {
+    func refreshDisplay() {
         if let frame = engine?.takeFrame() { draw(frame) }
         let t = DispatchTime.now().uptimeNanoseconds
         let elapsed = t - displaySampleStart
@@ -73,6 +73,9 @@ import Darwin
             displaySampleStart = t
             displaySamples = 0
         }
+    }
+
+    func pulseInput() {
         let bytes = input.pulse
         if !bytes.isEmpty { engine?.writeUART(bytes) }
     }
@@ -189,7 +192,8 @@ struct ConsoleView: View {
     @State private var resetUnavailable = false
     @StateObject private var panel = KodeckPanel()
     @Environment(\.scenePhase) private var phase
-    private let tick = Timer.publish(every: 0.065, on: .main, in: .common).autoconnect()
+    private let frameTick = Timer.publish(every: 1.0 / 60.0, on: .main, in: .common).autoconnect()
+    private let inputTick = Timer.publish(every: 0.065, on: .main, in: .common).autoconnect()
     private let mint = Color(red: 0.65, green: 0.9, blue: 0.66)
 
     var body: some View {
@@ -240,7 +244,12 @@ struct ConsoleView: View {
         .onChange(of: phase) { newPhase in
             if requestedLaunch { panel.active(newPhase == .active) }
         }
-        .onReceive(tick) { _ in if phase == .active { panel.pulse() } }
+        .onReceive(frameTick) { _ in
+            if requestedLaunch && phase == .active { panel.refreshDisplay() }
+        }
+        .onReceive(inputTick) { _ in
+            if requestedLaunch && phase == .active { panel.pulseInput() }
+        }
         .onDisappear { panel.active(false) }
     }
 
