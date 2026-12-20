@@ -37,6 +37,11 @@ static const ArcletNetDiagPair arclet_netdiag_pairs[] = {
     { "worker", "update_start" }, { "worker", "update_end" },
     ARCLET_HTTP_STAGES("http"), { "http", "redirect" },
     ARCLET_HTTP_STAGES("api"),
+    { "system_store", "queued" }, { "system_store", "wait_slot" },
+    { "system_store", "slot_ready" }, { "system_store", "worker_start" },
+    { "system_store", "worker_end" }, { "system_store", "download_start" },
+    { "system_store", "download_end" }, { "system_store", "verify_start" },
+    { "system_store", "verify_end" },
 };
 #undef ARCLET_HTTP_STAGES
 
