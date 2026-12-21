@@ -192,13 +192,13 @@ enum SimulatorStoreCatalogGate {
 }
 #endif
 
-/// The phone battery shown in the host status, not the virtual console battery.
+/// Studio S3 virtual hardware word: percent in bits 0..7, power in bits 14..15.
 struct KodeckPhoneBattery: Equatable {
-    enum Power: String {
-        case unknown = "Power unknown"
-        case unplugged = "Unplugged"
-        case charging = "Charging"
-        case full = "Full"
+    enum Power: UInt16 {
+        case unknown = 0
+        case unplugged = 1
+        case charging = 2
+        case full = 3
     }
 
     let percent: Int?
@@ -212,9 +212,7 @@ struct KodeckPhoneBattery: Equatable {
 
     static let unavailable = Self(level: -1, power: .unknown)
 
-    var label: String {
-        if let percent { return "iPhone \(percent)% · \(power.rawValue)" }
-        if power != .unknown { return "iPhone · \(power.rawValue)" }
-        return "iPhone battery unavailable"
+    var guestBits: UInt16 {
+        (power.rawValue << 14) | UInt16(percent ?? 0xff)
     }
 }

@@ -14,6 +14,7 @@ import CryptoKit
     var onFailure: ((String) -> Void)? { get set }
     var onStatus: ((String) -> Void)? { get set }
     func writeUART(_ bytes: [UInt8])
+    func setPhoneBattery(_ reading: KodeckPhoneBattery)
     func pause()
     func resume()
     var canRetrySetup: Bool { get }
@@ -57,7 +58,14 @@ private func appCPUSeconds() -> Double? {
 }
 
 @MainActor final class KodeckPanel: ObservableObject {
-    @Published private(set) var image: CGImage?
+    @Published private(set) var metalRenderer: KodeckMetalRenderer?
+    @Published private(set) var metalError: String?
+    @Published private(set) var hasPresentedMetalFrame = false
+    private var latestMetalRGB: Data?
+    private var pendingMetalFrame = false
+    private var pendingMetalRedraw = false
+    private var presentationEpoch: UInt64 = 0
+    private var waitingForFirstMetalFrameSince: UInt64?
     @Published private(set) var held: Set<KodeckKey> = []
     @Published private(set) var thumb: CGPoint = .zero
     @Published private(set) var status = "Emulator core not linked"
@@ -69,17 +77,39 @@ private func appCPUSeconds() -> Double? {
     private var hostCPUBaseline: Double?
     private var displaySampleStart = DispatchTime.now().uptimeNanoseconds
     private var input = KodeckInput()
+    private var phoneBattery = KodeckPhoneBattery.unavailable
     private var engine: KodeckEngine?
+
+    init() {
+        metalRenderer = KodeckMetalRenderer()
+        if metalRenderer == nil {
+            metalError = "Arclet needs Metal to display the console. Reopen Arclet or use a device that supports Metal."
+        }
+    }
 
     func connect(_ engine: KodeckEngine) {
         if self.engine === engine { return }
-        clear()
-        self.engine?.pause()
+        let wasPresenting = displayLink != nil
+        if wasPresenting {
+            active(false)
+        } else {
+            clear()
+            self.engine?.pause()
+        }
+        invalidatePresentation()
         self.engine = engine
+        engine.setPhoneBattery(phoneBattery)
         status = "Waiting for Arclet to become active"
         engine.onFailure = { [weak self] error in self?.status = error }
         engine.onStatus = { [weak self] status in self?.status = status }
+        if wasPresenting { active(true) }
     }
+    func setPhoneBattery(_ reading: KodeckPhoneBattery) {
+        guard reading != phoneBattery else { return }
+        phoneBattery = reading
+        engine?.setPhoneBattery(reading)
+    }
+
     func updateControls(_ state: KodeckControlState) {
         if thumb != state.thumb { thumb = state.thumb }
         let keys = state.keys
@@ -94,6 +124,7 @@ private func appCPUSeconds() -> Double? {
     func reset() -> Bool {
         guard engine?.reset() == true else { return false }
         clear()
+        invalidatePresentation()
         return true
     }
 
@@ -105,7 +136,52 @@ private func appCPUSeconds() -> Double? {
     func refreshDisplay() {
         guard let sample = engine?.takeFrame() else { return }
         displayTicks += 1
-        if let frame = sample.changedFrame { draw(frame) }
+        if let rgb = sample.changedFrame {
+            latestMetalRGB = rgb
+            pendingMetalFrame = true
+            if !hasPresentedMetalFrame && waitingForFirstMetalFrameSince == nil {
+                waitingForFirstMetalFrameSince = DispatchTime.now().uptimeNanoseconds
+            }
+        }
+        if let renderer = metalRenderer {
+            let firstPresentStalled = waitingForFirstMetalFrameSince.map {
+                DispatchTime.now().uptimeNanoseconds - $0 >= 3_000_000_000
+            } ?? false
+            if renderer.hasFailed || firstPresentStalled { failMetal() }
+            else if let bytes = latestMetalRGB, pendingMetalFrame || pendingMetalRedraw || renderer.needsLayoutRedraw {
+                let epoch = presentationEpoch
+                let countFrame = pendingMetalFrame
+                let first: (@MainActor @Sendable (Bool) -> Void)?
+                if hasPresentedMetalFrame { first = nil }
+                else {
+                    first = { [weak self] visible in
+                        guard let self, self.presentationEpoch == epoch else { return }
+                        if visible {
+                            self.hasPresentedMetalFrame = true
+                            self.waitingForFirstMetalFrameSince = nil
+                        } else if !self.hasPresentedMetalFrame {
+                            self.pendingMetalRedraw = true
+                        }
+                    }
+                }
+                if renderer.schedule(bytes, firstPresentation: first, finished: { [weak self] result in
+                    guard let self, self.presentationEpoch == epoch else { return }
+                    switch result {
+                    case .submitted:
+                        // Resizing an unchanged image is not a new-image event.
+                        if countFrame { self.displaySamples += 1 }
+                    case .busy:
+                        if countFrame { self.pendingMetalFrame = true }
+                        else { self.pendingMetalRedraw = true }
+                    case .unavailable:
+                        self.failMetal()
+                    }
+                }) {
+                    pendingMetalFrame = false
+                    pendingMetalRedraw = false
+                }
+            }
+        }
         let t = DispatchTime.now().uptimeNanoseconds
         if guestCommitBaseline == nil { guestCommitBaseline = sample.guestCommits }
         let elapsed = t - displaySampleStart
@@ -127,6 +203,24 @@ private func appCPUSeconds() -> Double? {
         }
     }
 
+    private func invalidatePresentation() {
+        metalRenderer?.invalidate()
+        presentationEpoch &+= 1
+        latestMetalRGB = nil
+        pendingMetalFrame = false
+        pendingMetalRedraw = false
+        waitingForFirstMetalFrameSince = nil
+        hasPresentedMetalFrame = false
+    }
+
+    private func failMetal() {
+        guard metalRenderer != nil else { return }
+        active(false)
+        metalRenderer = nil
+        metalError = "Metal could not display Arclet. Fully close and reopen Arclet to retry."
+        ArcletBootLog.shared.write("Metal presentation unavailable")
+    }
+
     func pulseInput() {
         let bytes = input.pulse
         if !bytes.isEmpty { engine?.writeUART(bytes) }
@@ -134,7 +228,7 @@ private func appCPUSeconds() -> Double? {
     func clear() { input.cancel(); held = []; thumb = .zero }
     func active(_ on: Bool) {
         if on {
-            guard displayLink == nil, engine != nil else { return }
+            guard displayLink == nil, engine != nil, metalRenderer != nil else { return }
             displaySampleStart = DispatchTime.now().uptimeNanoseconds
             displaySamples = 0
             displayTicks = 0
@@ -152,6 +246,7 @@ private func appCPUSeconds() -> Double? {
             displayLink = nil
             clear()
             engine?.pause()
+            invalidatePresentation()
         }
     }
     var canRetrySetup: Bool { engine?.canRetrySetup == true }
@@ -159,20 +254,9 @@ private func appCPUSeconds() -> Double? {
 
     func startEmbeddedGuest() {
         #if ARCLET_EMBEDDED_QEMU
+        guard metalRenderer != nil else { return }
         connect(EmbeddedKodeckEngine.shared)
         #endif
-    }
-    private func draw(_ bytes: Data) {
-        guard let rgba = KodeckVideo.rgba(bytes),
-              let provider = CGDataProvider(data: rgba as CFData),
-              let frame = CGImage(width: KodeckVideo.width, height: KodeckVideo.height,
-                  bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: KodeckVideo.width * 4,
-                  space: CGColorSpaceCreateDeviceRGB(),
-                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
-        else { return }
-        image = frame
-        displaySamples += 1
     }
 }
 
@@ -280,7 +364,6 @@ struct ConsoleView: View {
 #if targetEnvironment(simulator) && ARCLET_SIM_STORE_TEST
     @State private var diagnosticRelaunch = false
 #endif
-    @State private var phoneBattery = KodeckPhoneBattery.unavailable
     @StateObject private var panel = KodeckPanel()
     @Environment(\.scenePhase) private var phase
     private let inputTick = Timer.publish(every: 0.065, on: .main, in: .common).autoconnect()
@@ -320,9 +403,6 @@ struct ConsoleView: View {
                         Text("ARCLET  /  KODECK")
                             .font(.system(.caption, design: .monospaced).weight(.bold))
                         Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
-                        Text("·  " + phoneBattery.label)
-                            .font(.system(.caption2, design: .monospaced))
-                            .monospacedDigit()
                     }
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
@@ -331,7 +411,7 @@ struct ConsoleView: View {
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
-                .accessibilityLabel(Text("Arclet Kodeck menu. " + phoneBattery.label))
+                .accessibilityLabel(Text("Arclet Kodeck menu"))
                 .position(x: frame.size.width / 2, y: 29)
             }
         }
@@ -446,15 +526,22 @@ struct ConsoleView: View {
         @unknown default: power = .unknown
         }
         let reading = KodeckPhoneBattery(level: device.batteryLevel, power: power)
-        if reading != phoneBattery { phoneBattery = reading }
+        panel.setPhoneBattery(reading)
 #endif
     }
 
     private var screen: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 8).fill(Color.black)
-            if let image = panel.image {
-                Image(decorative: image, scale: 1).resizable().interpolation(.none)
+            if let renderer = panel.metalRenderer {
+                KodeckMetalScreen(renderer: renderer).allowsHitTesting(false)
+            }
+            if let error = panel.metalError {
+                Text(error)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(8)
             } else if !requestedLaunch {
                 Button {
                     requestedLaunch = true
@@ -467,7 +554,7 @@ struct ConsoleView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(mint)
-            } else {
+            } else if !panel.hasPresentedMetalFrame {
                 VStack(spacing: 4) {
                     Text(panel.status).font(.system(.caption2, design: .monospaced))
                         .multilineTextAlignment(.center).foregroundColor(.secondary).padding(5)
@@ -477,6 +564,8 @@ struct ConsoleView: View {
                             .tint(mint)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8)).accessibilityLabel("Kodeck display")
@@ -626,8 +715,10 @@ struct ConsoleView: View {
 #if ARCLET_EMBEDDED_QEMU
 private func receiveGuestFrame(_ bytes: UnsafePointer<UInt8>?, _ count: Int,
                                _ context: UnsafeMutableRawPointer?) {
-    guard let bytes, let context else { return }
-    Unmanaged<KodeckFrameMailbox>.fromOpaque(context).takeUnretainedValue().offer(bytes, count: count)
+    guard let context else { return }
+    let mailbox = Unmanaged<KodeckFrameMailbox>.fromOpaque(context).takeUnretainedValue()
+    if let bytes { mailbox.offer(bytes, count: count) }
+    else if count == 0 { mailbox.guestDidReset() }
 }
 
 private func receiveBootTrace(_ text: UnsafePointer<CChar>?) {
@@ -681,11 +772,13 @@ private final class ArcletNative: @unchecked Sendable {
     typealias Trace = @convention(c) (UnsafePointer<CChar>?) -> Void
     typealias Run = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?, Frame?, Trace?, Trace?, UnsafeMutableRawPointer?) -> Int32
     typealias UART = @convention(c) (UnsafePointer<UInt8>?, Int) -> Int
+    typealias Battery = @convention(c) (UInt16) -> Void
     typealias Pause = @convention(c) (Int32) -> Void
     typealias Query = @convention(c) () -> Int32
 
     let run: Run
     let writeUART: UART
+    let setBattery: Battery
     let pause: Pause
     let bootStage: Query
     let requestReset: Query
@@ -713,6 +806,7 @@ private final class ArcletNative: @unchecked Sendable {
             }
             run = try symbol("arclet_qemu_run", as: Run.self)
             writeUART = try symbol("arclet_qemu_uart", as: UART.self)
+            setBattery = try symbol("arclet_qemu_set_battery", as: Battery.self)
             pause = try symbol("arclet_qemu_pause", as: Pause.self)
             bootStage = try symbol("arclet_qemu_boot_stage", as: Query.self)
             requestReset = try symbol("arclet_qemu_request_reset", as: Query.self)
@@ -730,6 +824,7 @@ private final class ArcletNative: @unchecked Sendable {
     private let mailbox = KodeckFrameMailbox()
     private var native: ArcletNative?
     private var wantsPause = false
+    private var phoneBattery = KodeckPhoneBattery.unavailable
     private enum BootPhase: String {
         case local = "Preparing local flash and eFuse"
         case findGuest = "Checking GitHub for the latest Arclet OS"
@@ -820,12 +915,19 @@ private final class ArcletNative: @unchecked Sendable {
         guard started else { return }
         bytes.withUnsafeBufferPointer { _ = native?.writeUART($0.baseAddress, $0.count) }
     }
+    func setPhoneBattery(_ reading: KodeckPhoneBattery) {
+        phoneBattery = reading
+        native?.setBattery(reading.guestBits)
+    }
     func pause() {
         wantsPause = true
+        mailbox.setActive(false)
         native?.pause(1)
     }
     func reset() -> Bool {
-        guard started, let native, native.requestReset() != 0 else { return false }
+        guard started, let native else { return false }
+        mailbox.beginReset()
+        guard native.requestReset() != 0 else { mailbox.cancelReset(); return false }
         ArcletBootLog.shared.write("Guest reset requested")
         return true
     }
@@ -839,6 +941,7 @@ private final class ArcletNative: @unchecked Sendable {
     }
     func resume() {
         wantsPause = false
+        mailbox.setActive(true)
         native?.pause(0)
         guard !started else { return }
         started = true
@@ -876,6 +979,7 @@ private final class ArcletNative: @unchecked Sendable {
                         DispatchQueue.main.async {
                             guard let self else { return }
                             self.native = native
+                            native.setBattery(self.phoneBattery.guestBits)
                             native.pause(self.wantsPause ? 1 : 0)
                         }
                         let result = try Self.runGuest(arguments, mailbox: box, native: native)
@@ -1029,7 +1133,7 @@ private final class ArcletNative: @unchecked Sendable {
                 "-drive", "file=\(escaped(efuse)),if=none,format=raw,id=efuse",
                 "-global", "driver=nvram.esp32s3.efuse,property=drive,value=efuse",
                 "-global", "driver=timer.esp32s3.timg,property=wdt_disable,value=true",
-                // The guest has no live phone battery feed. 0xff means unknown, not a fake 80%.
+                // At reset the virtual hardware starts unknown until the host publishes its latest sample.
                 "-device", "loader,addr=0x20030000,data=0x414300ff,data-len=4", "-no-reboot"]
     }
 }

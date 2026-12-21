@@ -46,6 +46,8 @@ jobs:
         run: cc -std=c11 -Wall -Wextra -Werror -I tools Tests/netdiag.c -o "$RUNNER_TEMP/netdiag" && "$RUNNER_TEMP/netdiag"
       - name: Reject incomplete RGB commit windows
         run: cc -std=c11 -Wall -Wextra -Werror -I tools Tests/frame-contract.c -o "$RUNNER_TEMP/frame-contract" && "$RUNNER_TEMP/frame-contract"
+      - name: Test live Studio S3 battery register contract
+        run: cc -std=c11 -Wall -Wextra -Werror -I tools Tests/studio-battery.c -o "$RUNNER_TEMP/studio-battery" && "$RUNNER_TEMP/studio-battery"
   cross-compile:
     needs: factory-contract
     runs-on: macos-15
@@ -119,9 +121,22 @@ jobs:
           xcrun swiftc -swift-version 5 -parse-as-library ArcletPad/GuestProvisioning.swift Tests/GuestProvisioningTests.swift -o "$RUNNER_TEMP/arclet-guest-provisioning-tests"
           if [[ "$LIVE_GUEST" == true ]]; then
             "$RUNNER_TEMP/arclet-guest-provisioning-tests" --live | tee "$RUNNER_TEMP/arclet-guest-provisioning-receipt.txt"
+            # The signed release must contain the guest side of live battery before publishing.
+            python3 -c 'import re,sys; v=re.search(r"^Live GitHub release v([0-9]+[.][0-9]+[.][0-9]+): verified official signature and image; subsequent setup offline passed$",open(sys.argv[1]).read(),re.M); assert v and tuple(map(int,v[1].split("."))) >= (0,2,11), "Studio S3 v0.2.11 or newer is required for battery state"' "$RUNNER_TEMP/arclet-guest-provisioning-receipt.txt"
           else
             "$RUNNER_TEMP/arclet-guest-provisioning-tests"
           fi
+      - name: Compile the Metal shader and run RGB565 GPU readback when GPU is available
+        working-directory: arclet-ios-source
+        run: |
+          set -euo pipefail
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent metalToolchain
+          fi
+          xcrun -sdk macosx metal -c ArcletPad/KodeckMetal.metal -o "$RUNNER_TEMP/arclet-metal.air"
+          xcrun -sdk macosx metallib "$RUNNER_TEMP/arclet-metal.air" -o "$RUNNER_TEMP/arclet-metal.metallib"
+          xcrun swiftc -swift-version 5 -parse-as-library ArcletPad/RGB565.swift Tests/MetalSmoke.swift -o "$RUNNER_TEMP/arclet-metal-smoke"
+          "$RUNNER_TEMP/arclet-metal-smoke" "$RUNNER_TEMP/arclet-metal.metallib"
       - name: Select a matching Apple SDK and sysroot
         env:
           STORE_SIMULATOR: ${{ inputs.simulator_store_test }}
@@ -338,10 +353,59 @@ jobs:
           # iPhoneOS compiler probes. Keep native build tools separate.
           python3 -c 'from pathlib import Path; p=Path("../configure"); s=p.read_text(); k="  echo \"[properties]\" >> $cross"; assert s.count(k)==1; p.write_text(s.replace(k,k+"\n  echo \"needs_exe_wrapper = true\" >> $cross"))'
           # TCI stores bytecode in data pages, never executable host instructions.
-          cp "$GITHUB_WORKSPACE/arclet-ios-source/tools/arclet-netdiag.h" ../system/
+          cp "$GITHUB_WORKSPACE/arclet-ios-source/tools/arclet-netdiag.h" "$GITHUB_WORKSPACE/arclet-ios-source/tools/arclet-studio-battery.h" ../system/
           cp "$GITHUB_WORKSPACE/arclet-ios-source/tools/arclet-frame-contract.h" ../hw/display/
           python3 - <<'PY'
           from pathlib import Path
+          # Elevate the actual foreground MTTCG workers, not Swift/UI or all QEMU threads.
+          # The existing pause path still parks both vCPUs when the app is inactive.
+          p = Path('../accel/tcg/tcg-accel-ops-mttcg.c')
+          s = p.read_text()
+          def mttcg_change(old, new):
+              global s
+              assert s.count(old) == 1, f"Unexpected MTTCG source: {old}"
+              s = s.replace(old, new)
+          mttcg_change('#include "qemu/osdep.h"', '''#include "qemu/osdep.h"
+          #ifdef __APPLE__
+          #include <TargetConditionals.h>
+          #if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
+          #include <pthread/qos.h>
+          #define ARCLET_IPHONE_VCPU_QOS 1
+          #endif
+          #endif''')
+          mttcg_change('    CPUState *cpu = arg;', '''    CPUState *cpu = arg;
+          #ifdef ARCLET_IPHONE_VCPU_QOS
+              qos_class_t original_qos = QOS_CLASS_UNSPECIFIED;
+              int original_priority = 0;
+              bool foreground_qos = false;
+              bool qos_applied = false;
+              pthread_get_qos_class_np(pthread_self(), &original_qos, &original_priority);
+              /* UNSPECIFIED is a query result, not a class to pass to the setter. */
+              if (original_qos == QOS_CLASS_UNSPECIFIED) {
+                  original_qos = QOS_CLASS_DEFAULT;
+                  original_priority = 0;
+              }
+          #endif''')
+          mttcg_change('            bql_unlock();\n            r = tcg_cpu_exec(cpu);',
+                       '''            bql_unlock();
+          #ifdef ARCLET_IPHONE_VCPU_QOS
+                      if (!foreground_qos) {
+                          foreground_qos = true;
+                          qos_applied = pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) == 0;
+                      }
+          #endif
+                      r = tcg_cpu_exec(cpu);''')
+          mttcg_change('        qemu_wait_io_event(cpu);', '''#ifdef ARCLET_IPHONE_VCPU_QOS
+                  if (foreground_qos && !cpu_can_run(cpu)) {
+                      if (qos_applied) {
+                          pthread_set_qos_class_self_np(original_qos, original_priority);
+                      }
+                      foreground_qos = false;
+                      qos_applied = false;
+                  }
+          #endif
+                  qemu_wait_io_event(cpu);''')
+          p.write_text(s)
           p = Path('../chardev/char-null.c')
           s = p.read_text()
           anchor = 'static void char_null_class_init(ObjectClass *oc, void *data)'
@@ -621,7 +685,11 @@ jobs:
           #include "qemu/timer.h"
           #include "sysemu/sysemu.h"
           #include "sysemu/runstate.h"
+          #include "sysemu/reset.h"
+          #include "exec/memory.h"
+          #include "exec/address-spaces.h"
           #include "arclet-netdiag.h"
+          #include "arclet-studio-battery.h"
 
           #define UART_CAPACITY 256
 
@@ -685,6 +753,19 @@ jobs:
           static uint8_t uart[UART_CAPACITY];
           static size_t read_index, write_index;
           static gint launched, paused_wanted, boot_stage, reset_wanted;
+          static gint battery_wanted = ARCLET_STUDIO_UNKNOWN_PERCENT;
+          /* This is read/written only by the existing QEMU owner timer. */
+          static int battery_applied = -1;
+
+          /* A null frame is a lifecycle event, never a partial image. */
+          static void arclet_ios_frame_epoch_reset(void *unused)
+          {
+              (void)unused;
+              if (on_frame != NULL) {
+                  on_frame(NULL, 0, callback_context);
+              }
+          }
+
           void arclet_ios_kodeck_frame_committed(const void *pixels, size_t count);
           void arclet_ios_kodeck_frame_committed(const void *pixels, size_t count)
           {
@@ -698,6 +779,8 @@ jobs:
           size_t arclet_qemu_uart(const uint8_t *bytes, size_t count);
           __attribute__((visibility("default")))
           void arclet_qemu_pause(int pause);
+          __attribute__((visibility("default")))
+          void arclet_qemu_set_battery(uint16_t sample);
           __attribute__((visibility("default")))
           int arclet_qemu_request_reset(void);
           __attribute__((visibility("default")))
@@ -723,6 +806,28 @@ jobs:
               }
               g_mutex_unlock(&uart_lock);
               return accepted;
+          }
+
+          void arclet_qemu_set_battery(uint16_t sample)
+          {
+              g_atomic_int_set(&battery_wanted, sample);
+          }
+
+          static void publish_studio_battery(void)
+          {
+              int sample = g_atomic_int_get(&battery_wanted);
+              if (sample == battery_applied) {
+                  return;
+              }
+              uint32_t config = ldl_le_phys(&address_space_memory, ARCLET_STUDIO_CONFIG_ADDRESS);
+              if ((config & 0xffff0000u) != ARCLET_STUDIO_CONFIG_MAGIC) {
+                  return;
+              }
+              uint32_t next = arclet_studio_battery_merge(config, sample);
+              if (next != config) {
+                  stl_le_phys(&address_space_memory, ARCLET_STUDIO_CONFIG_ADDRESS, next);
+              }
+              battery_applied = sample;
           }
 
           void arclet_qemu_pause(int pause)
@@ -752,16 +857,19 @@ jobs:
               (void)unused;
               if (g_atomic_int_get(&paused_wanted)) {
                   g_atomic_int_set(&boot_stage, 3);
+                  battery_applied = -1;
                   if (runstate_is_running()) {
                       vm_stop(RUN_STATE_PAUSED);
                   }
                   goto rearm;
               }
+              publish_studio_battery();
               if (runstate_check(RUN_STATE_PAUSED)) {
                   vm_start();
               }
               g_atomic_int_set(&boot_stage, 4);
               if (g_atomic_int_compare_and_exchange(&reset_wanted, 1, 0)) {
+                  battery_applied = -1;
                   g_mutex_lock(&uart_lock);
                   read_index = write_index;
                   g_mutex_unlock(&uart_lock);
@@ -808,6 +916,7 @@ jobs:
               if (trace) { trace("Enter qemu_init"); }
               qatomic_set(&arclet_ios_boot_error_trace, error_trace);
               qemu_init(argc, argv);
+              qemu_register_reset(arclet_ios_frame_epoch_reset, NULL);
               arclet_ios_check_uart_transport(trace);
               qatomic_set(&arclet_ios_boot_error_trace, NULL);
               if (trace) { trace("qemu_init returned; arming input timer"); }
@@ -838,7 +947,7 @@ jobs:
           grep -Eq "platform[[:space:]]+${ARCLET_MACH_PLATFORM}[[:space:]]*$" platform.txt
           grep -Eq 'minos[[:space:]]+15\.0' platform.txt
           xcrun nm -gU libarclet-qemu-ios.dylib > symbols.txt
-          for export in run uart pause boot_stage request_reset; do grep -Eq " _arclet_qemu_${export}\$" symbols.txt; done
+          for export in run uart pause boot_stage request_reset set_battery; do grep -Eq " _arclet_qemu_${export}\$" symbols.txt; done
           xcrun otool -L libarclet-qemu-ios.dylib
       - name: Stage and validate iOS embedded frameworks
         run: |
@@ -1008,7 +1117,7 @@ jobs:
           git -C "$qemu" diff --binary HEAD -- . > "$out/arclet-qemu-build-patches.patch"
           mkdir -p "$out/generated-qemu-source/hw/display" "$out/generated-qemu-source/system"
           cp "$qemu/hw/display/arclet-frame-contract.h" "$out/generated-qemu-source/hw/display/"
-          cp "$qemu/system/arclet-ios-entry.c" "$qemu/system/arclet-netdiag.h" "$out/generated-qemu-source/system/"
+          cp "$qemu/system/arclet-ios-entry.c" "$qemu/system/arclet-netdiag.h" "$qemu/system/arclet-studio-battery.h" "$out/generated-qemu-source/system/"
           for notice in LICENSE COPYING COPYING.LIB; do
             cp "$qemu/$notice" "$RUNNER_TEMP/arclet-dependency-notices/QEMU-$notice"
           done
@@ -1051,6 +1160,7 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName' "$PACKED/Info.plist")" = AppIcon
           test -n "$(find "$PACKED" -maxdepth 1 -type f -name 'AppIcon*60x60*@2x.png' -print -quit)"
           test -x "$PACKED/ArcletPad"
+          test -s "$PACKED/default.metallib"
           test -x "$PACKED/Frameworks/ArcletQemu.framework/ArcletQemu"
           find "$PACKED/Frameworks" -maxdepth 1 -name 'libslirp*.framework' -print | grep libslirp
           find "$PACKED/Frameworks" -maxdepth 1 -name 'libgcrypt*.framework' -print | grep libgcrypt
@@ -1077,17 +1187,18 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == ostapyrih/Arclet-iOS && -n "$REVIEW" ]]
-          tag=v0.1.0-alpha.16
+          tag=v0.1.0-alpha.17
           existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
           if grep -Fxq "$tag" <<< "$existing"; then exit 1; fi
           cd "$RUNNER_TEMP"
           shasum -a 256 ArcletPad-iOS15-arm64-unsigned.ipa ArcletPad-iOS15-corresponding-source.tar.gz iOS-release-inventory.json > SHA256SUMS
           printf '%s\n' \
             'Unsigned iPhoneOS arm64 build for iOS 15+. Ordinary Apple signing and provisioning are needed for installation.' \
-            'No Arclet OS image is bundled. First boot downloads and verifies Studio S3 from the latest official Arclet OS release, then uses the existing disk offline. The top bar shows actual iPhone battery and charging state. The source archive includes the QEMU port, rebuild recipe and accompanying notices.' \
+            'No Arclet OS image is bundled. First boot downloads and verifies Studio S3 from the latest official Arclet OS release, then uses the existing disk offline. The guest receives the actual iPhone battery reading. Use the latest signed Studio S3 OS to see charge status inside Arclet. The source archive includes the QEMU port, rebuild recipe and accompanying notices.' \
+            'This build uses Metal for the display and prioritizes the active emulation threads; no physical-device FPS gain is claimed.' \
             'iOS Simulator Store previously passed; physical iPhone performance and installed-game behavior remain to be verified.' \
             'Matching source and notice checks passed; see the attached inventory and source archive.' > Notes.md
-          gh release create "$tag" ArcletPad-iOS15-arm64-unsigned.ipa ArcletPad-iOS15-corresponding-source.tar.gz iOS-release-inventory.json SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title 'Arclet-iOS v0.1.0-alpha.16' --notes-file Notes.md
+          gh release create "$tag" ArcletPad-iOS15-arm64-unsigned.ipa ArcletPad-iOS15-corresponding-source.tar.gz iOS-release-inventory.json SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title 'Arclet-iOS v0.1.0-alpha.17' --notes-file Notes.md
       - name: Keep verification-only IPA on runner
         if: '!inputs.simulator_store_test && !inputs.publish_reviewed_device'
         run: echo "Device IPA verification only; binary upload remains disabled without the approved release path."

@@ -4,6 +4,8 @@ Private side project, independent of Arclet OS and Arclet Studio. The target is 
 
 **Status:** iOS control/display shell and protocol tests. The Espressif QEMU core is not linked yet. This isn't an installable emulator release and cannot boot Arclet OS yet.
 
+Battery lives inside Arclet OS: the launcher shows the actual iPhone percentage, a charging bolt, or a full-battery check. Existing installs gain the new charge indicator via the normal signed Studio S3 update in Settings → Updates; existing saves stay in place.
+
 ## Build the shell
 
 Open `ArcletPad.xcodeproj` on a Mac with Xcode that supports the iOS 15 deployment target. For a compile-only build:
@@ -47,6 +49,7 @@ The boot check is offline and proves guest UART readiness and profile selection,
 
 - Use an in-process Espressif QEMU Xtensa core. The interpreter is the portable baseline; benchmark native TCG separately if the installed device runtime already permits it. The app does not change the device's security configuration. Use the signed shared Studio S3 factory, not a physical-device factory image.
 - Keep the Kodeck profile: ESP32-S3, 16 MiB persistent virtual flash in the private app container, 8 MiB octal PSRAM, 320×240 RGB565 scanout, UART0 for control and logs. Connect these to `KodeckEngine` without SDL or desktop FIFO snapshots.
+- The display uses Metal only: the worker uploads complete RGB565 frames directly, and the shader unpacks pixels with nearest-neighbor scaling. If Metal cannot start or present, Arclet reports it instead of switching renderers.
 - The panel uses the Kodeck layout: left stick, right A/B/X/Y diamond, L/R shoulders, and Home. The existing firmware adapter maps the stick to directional deflections, not proportional analog travel. Treat touchscreen-as-guest-peripheral, SD and audio as separate tests.
 - On the physical iPhone 6s with networking off: boot to Arclet Home; check simultaneous controls, start an unchanged signed package accepted by the guest and verify persistent flash over restart. Measure startup, FPS and input latency on the phone before calling it playable.
 - Respect the existing Arclet package verification and ordinary iOS signing. Keep private builds and keys out of Git; check third-party license obligations before any distribution.

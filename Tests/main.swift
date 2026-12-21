@@ -20,61 +20,150 @@ precondition(input.pulse.isEmpty)
 input.set(.y, down: true)
 input.cancel()
 precondition(input.pulse.isEmpty)
-precondition(KodeckVideo.rgba(Data(repeating: 0, count: KodeckVideo.byteCount - 1)) == nil)
-var pixels = Data(repeating: 0, count: KodeckVideo.byteCount)
-pixels.replaceSubrange(0..<6, with: [0x00, 0xf8, 0xe0, 0x07, 0x1f, 0x00])
-let rgba = KodeckVideo.rgba(pixels)!
-precondition(Array(rgba.prefix(16)) == [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 255])
-let frameMailbox = KodeckFrameMailbox()
+// A manually drained executor proves scheduling/ordering without sleeps.
+final class ManualFrameWorker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var jobs: [@Sendable () -> Void] = []
+    var pending: Int { lock.lock(); defer { lock.unlock() }; return jobs.count }
+    func enqueue(_ work: @escaping @Sendable () -> Void) {
+        lock.lock(); jobs.append(work); lock.unlock()
+    }
+    func run() {
+        lock.lock()
+        let work = jobs.removeFirst()
+        lock.unlock()
+        work()
+    }
+}
+
+let worker = ManualFrameWorker()
+let frameMailbox = KodeckFrameMailbox(schedule: { worker.enqueue($0) })
+frameMailbox.setActive(true)
 var liveRGB = [UInt8](repeating: 0, count: KodeckVideo.byteCount)
 func guestCommit(_ count: Int = KodeckVideo.byteCount) {
     liveRGB.withUnsafeBufferPointer { frameMailbox.offer($0.baseAddress!, count: count) }
 }
 guestCommit(KodeckVideo.byteCount - 1)
-precondition(frameMailbox.take().guestCommits == 0)
+precondition(frameMailbox.take().guestCommits == 0 && worker.pending == 0)
 guestCommit()
 let blankCommit = frameMailbox.take()
 precondition(blankCommit.changedFrame == nil && blankCommit.guestCommits == 1)
+worker.run()
 precondition(!frameMailbox.hasVisibleFrame)
 liveRGB[0] = 9
 liveRGB[liveRGB.count - 1] = 10
 guestCommit()
 liveRGB[0] = 20  // The next guest frame is only partially drawn.
+precondition(frameMailbox.take().changedFrame == nil)
+worker.run()
 let stableCommit = frameMailbox.take()
 precondition(stableCommit.changedFrame?.first == 9 && stableCommit.changedFrame?.last == 10)
 precondition(stableCommit.guestCommits == 2 && frameMailbox.hasVisibleFrame)
 precondition(frameMailbox.take().changedFrame == nil)
-liveRGB[liveRGB.count - 1] = 21
-guestCommit()
-liveRGB[0] = 30
-liveRGB[liveRGB.count - 1] = 31
-guestCommit()
+for i in 1...400 {
+    liveRGB[0] = UInt8(truncatingIfNeeded: i)
+    liveRGB[liveRGB.count - 1] = UInt8(truncatingIfNeeded: i + 1)
+    guestCommit()
+}
+precondition(worker.pending == 1)
+worker.run()
 let latestCommit = frameMailbox.take()
-precondition(latestCommit.changedFrame?.first == 30 && latestCommit.changedFrame?.last == 31)
-precondition(latestCommit.guestCommits == 4)  // Batched host tick did not erase a guest commit.
-guestCommit()
-let repeatedCommit = frameMailbox.take()
-precondition(repeatedCommit.changedFrame == nil && repeatedCommit.guestCommits == 5)
+precondition(latestCommit.changedFrame?.first == 144 && latestCommit.changedFrame?.last == 145)
+precondition(latestCommit.guestCommits == 402 && worker.pending == 0)
+for _ in 1...50 { guestCommit() }
+worker.run()
+precondition(frameMailbox.take().changedFrame == nil)
+precondition(frameMailbox.take().guestCommits == 452)
 liveRGB = [UInt8](repeating: 0, count: KodeckVideo.byteCount)
 guestCommit()
+worker.run()
 precondition(frameMailbox.take().changedFrame?.allSatisfy { $0 == 0 } == true)
+
+// A lifecycle edge with queued work removes that raw snapshot. The
+// previous drain task may run, but cannot publish anything from its old epoch.
+liveRGB[0] = 44
+guestCommit()
+frameMailbox.setActive(false)
+frameMailbox.setActive(true)
+worker.run()
+precondition(frameMailbox.take().changedFrame == nil && !frameMailbox.hasVisibleFrame)
+guestCommit()
+worker.run()
+precondition(frameMailbox.take().changedFrame?.first == 44)
+
+// Pause clears an already prepared frame too, not only the raw pending slot.
+liveRGB[0] = 47
+guestCommit()
+worker.run()
+frameMailbox.setActive(false)
+precondition(frameMailbox.take().changedFrame == nil)
+guestCommit()
+precondition(worker.pending == 0)
+frameMailbox.setActive(true)
+guestCommit()
+worker.run()
+precondition(frameMailbox.take().changedFrame?.first == 47)
+
+// Reset requests are asynchronous. Old frames are ignored until the actual
+// QEMU reset callback advances the generation; initial blank frames are hidden.
+liveRGB[0] = 53
+guestCommit()
+frameMailbox.beginReset()
+worker.run()
+precondition(frameMailbox.take().changedFrame == nil && !frameMailbox.hasVisibleFrame)
+let beforeReset = frameMailbox.take().guestCommits
+guestCommit()
+precondition(frameMailbox.take().guestCommits == beforeReset && worker.pending == 0)
+frameMailbox.guestDidReset()
+liveRGB = [UInt8](repeating: 0, count: KodeckVideo.byteCount)
+guestCommit()
+worker.run()
+precondition(frameMailbox.take().changedFrame == nil)
+liveRGB[0] = 59
+guestCommit()
+worker.run()
+precondition(frameMailbox.take().changedFrame?.first == 59)
+frameMailbox.beginReset()
+frameMailbox.cancelReset()
+guestCommit()
+worker.run()
+precondition(frameMailbox.take().changedFrame?.first == 59)
+
+precondition(KodeckMetalViewport.fit(width: 640, height: 500) ==
+             KodeckMetalViewport(x: 0, y: 10, width: 640, height: 480))
+precondition(KodeckMetalViewport.fit(width: 700, height: 480) ==
+             KodeckMetalViewport(x: 30, y: 0, width: 640, height: 480))
+precondition(KodeckMetalViewport.fit(width: 0, height: 480) == nil)
+let slots = KodeckMetalSlots()
+let gpuFirst = slots.acquire()!
+let gpuSecond = slots.acquire()!
+precondition(gpuFirst.slot != gpuSecond.slot && slots.acquire() == nil)
+slots.invalidate()
+precondition(!slots.isCurrent(gpuFirst.epoch) && slots.acquire() == nil)
+slots.complete(gpuSecond.slot)
+let fresh = slots.acquire()!
+precondition(fresh.slot == gpuSecond.slot && slots.isCurrent(fresh.epoch))
+slots.complete(gpuFirst.slot)
+slots.complete(fresh.slot, failed: true)
+precondition(slots.hasFailed && slots.acquire() == nil)
+
 precondition(KodeckHostCPU.percent(start: 2, end: 5, wallSeconds: 2) == 150)
 precondition(KodeckHostCPU.percent(start: nil, end: 5, wallSeconds: 2) == nil)
 precondition(KodeckHostCPU.percent(start: 5, end: 2, wallSeconds: 2) == nil)
 precondition(KodeckHostCPU.percent(start: 2, end: 5, wallSeconds: 0) == nil)
-print("Kodeck exact completed-frame snapshots, repeats, RGB565, and host CPU accounting passed")
+print("Kodeck complete RGB565 snapshots, coalescing, render lifecycle, geometry, GPU upload slots, and host CPU accounting passed")
 
-precondition(KodeckPhoneBattery(level: 0.569, power: .charging).label == "iPhone 57% · Charging")
-precondition(KodeckPhoneBattery(level: 1, power: .full).label == "iPhone 100% · Full")
-precondition(KodeckPhoneBattery(level: 1, power: .unplugged).label == "iPhone 100% · Unplugged")
-precondition(KodeckPhoneBattery(level: 0, power: .unplugged).label == "iPhone 0% · Unplugged")
-precondition(KodeckPhoneBattery(level: 0.3, power: .unknown).label == "iPhone 30% · Power unknown")
-precondition(KodeckPhoneBattery(level: -1, power: .charging).label == "iPhone · Charging")
-for invalid: Float in [-1, 1.01, .nan, .infinity] {
+precondition(KodeckPhoneBattery(level: 0.569, power: .charging).guestBits == 0x8039)
+precondition(KodeckPhoneBattery(level: 1, power: .full).guestBits == 0xc064)
+precondition(KodeckPhoneBattery(level: 1, power: .unplugged).guestBits == 0x4064)
+precondition(KodeckPhoneBattery(level: 0, power: .unplugged).guestBits == 0x4000)
+precondition(KodeckPhoneBattery(level: 0.3, power: .unknown).guestBits == 0x001e)
+precondition(KodeckPhoneBattery(level: -1, power: .charging).guestBits == 0x80ff)
+for invalid in [Float.nan, .infinity, -1, 1.01] {
     precondition(KodeckPhoneBattery(level: invalid, power: .unknown) == .unavailable)
 }
-precondition(KodeckPhoneBattery.unavailable.label == "iPhone battery unavailable")
-print("iPhone battery status, unplugged/full distinction and unknown values passed")
+precondition(KodeckPhoneBattery.unavailable.guestBits == 0x00ff)
+print("Studio S3 battery percent and power-state wire fixtures passed")
 
 func shifted(_ center: CGPoint, x: CGFloat = 0, y: CGFloat = 0) -> CGPoint {
     CGPoint(x: center.x + x, y: center.y + y)
