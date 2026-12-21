@@ -46,7 +46,7 @@ import Foundation
         }
     }
 
-    private static func fails(_ flash: URL, _ fetch: StudioS3GuestProvisioning.Fetch) async throws {
+    private static func fails(_ flash: URL, _ fetch: @escaping StudioS3GuestProvisioning.Fetch) async throws {
         do {
             _ = try await StudioS3GuestProvisioning.provisionFlash(at: flash, root: productRoot, fetch: fetch) { _ in }
             fatalError("invalid provision succeeded")
