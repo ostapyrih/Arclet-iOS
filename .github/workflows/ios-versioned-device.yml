@@ -1,4 +1,4 @@
-name: Verify iPhoneOS Studio S3 0.2.9 candidate
+name: Verify iPhoneOS downloadable Arclet OS candidate
 
 on:
   workflow_dispatch:

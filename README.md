@@ -1,6 +1,6 @@
 # Arclet iOS
 
-Private side project, independent of Arclet OS and Arclet Studio. The target is a **standalone firmware emulator** for an iPhone 6s on iOS 15, using the Kodeck v0.5 layout. It must not depend on a Mac or network after installation.
+Private side project, independent of Arclet OS and Arclet Studio. The target is a **standalone firmware emulator** for an iPhone 6s on iOS 15, using the Kodeck v0.5 layout. It does not need a Mac after installation. The first boot needs internet; later boots use the existing virtual flash and cached boot ROM offline.
 
 **Status:** iOS control/display shell and protocol tests. The Espressif QEMU core is not linked yet. This isn't an installable emulator release and cannot boot Arclet OS yet.
 
@@ -14,6 +14,8 @@ xcodebuild -project ArcletPad.xcodeproj -target ArcletPad -sdk iphoneos \
 ```
 
 For installation use Xcode's normal development signing with the appropriate team and a connected device. The compile-only build cannot be installed on a stock iPhone.
+
+The production IPA does not include Arclet OS. When no guest disk exists, Start Arclet downloads the signed Studio S3 manifest and factory from the latest [official Arclet OS release](https://github.com/ostapyrih/Arclet/releases/latest). Arclet verifies the system signature and factory digest before creating the flash. Retry Setup retries failed downloads; an existing guest disk is kept, not updated or overwritten. The boot ROM is separately downloaded and verified on first use.
 
 Run the portable input/frame conversion tests:
 

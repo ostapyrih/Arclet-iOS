@@ -191,3 +191,30 @@ enum SimulatorStoreCatalogGate {
     }
 }
 #endif
+
+/// The phone battery shown in the host status, not the virtual console battery.
+struct KodeckPhoneBattery: Equatable {
+    enum Power: String {
+        case unknown = "Power unknown"
+        case unplugged = "Unplugged"
+        case charging = "Charging"
+        case full = "Full"
+    }
+
+    let percent: Int?
+    let power: Power
+
+    init(level: Float, power: Power) {
+        percent = level.isFinite && (0...1).contains(level)
+            ? Int((level * 100).rounded()) : nil
+        self.power = power
+    }
+
+    static let unavailable = Self(level: -1, power: .unknown)
+
+    var label: String {
+        if let percent { return "iPhone \(percent)% · \(power.rawValue)" }
+        if power != .unknown { return "iPhone · \(power.rawValue)" }
+        return "iPhone battery unavailable"
+    }
+}

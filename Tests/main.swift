@@ -64,6 +64,18 @@ precondition(KodeckHostCPU.percent(start: 5, end: 2, wallSeconds: 2) == nil)
 precondition(KodeckHostCPU.percent(start: 2, end: 5, wallSeconds: 0) == nil)
 print("Kodeck exact completed-frame snapshots, repeats, RGB565, and host CPU accounting passed")
 
+precondition(KodeckPhoneBattery(level: 0.569, power: .charging).label == "iPhone 57% · Charging")
+precondition(KodeckPhoneBattery(level: 1, power: .full).label == "iPhone 100% · Full")
+precondition(KodeckPhoneBattery(level: 1, power: .unplugged).label == "iPhone 100% · Unplugged")
+precondition(KodeckPhoneBattery(level: 0, power: .unplugged).label == "iPhone 0% · Unplugged")
+precondition(KodeckPhoneBattery(level: 0.3, power: .unknown).label == "iPhone 30% · Power unknown")
+precondition(KodeckPhoneBattery(level: -1, power: .charging).label == "iPhone · Charging")
+for invalid: Float in [-1, 1.01, .nan, .infinity] {
+    precondition(KodeckPhoneBattery(level: invalid, power: .unknown) == .unavailable)
+}
+precondition(KodeckPhoneBattery.unavailable.label == "iPhone battery unavailable")
+print("iPhone battery status, unplugged/full distinction and unknown values passed")
+
 func shifted(_ center: CGPoint, x: CGFloat = 0, y: CGFloat = 0) -> CGPoint {
     CGPoint(x: center.x + x, y: center.y + y)
 }

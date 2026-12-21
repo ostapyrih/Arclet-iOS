@@ -25,7 +25,7 @@ def check(ok, text):
 def sha(file):
     return hashlib.file_digest(file,"sha256").hexdigest()
 
-def inventory(ipa, src, pin):
+def inventory(ipa, src):
     receipt = json.loads((src/"sources.json").read_bytes())
     for name in ("arclet-ios-host-source.tar.gz","qemu-base-source-no-bios.tar.gz",
                  "arclet-qemu-build-patches.patch","QEMU-REBUILD.txt","generated-qemu-source"):
@@ -46,7 +46,7 @@ def inventory(ipa, src, pin):
         for n in names:
             parts=PurePosixPath(n).parts
             check(parts and parts[0]=="Payload" and not any(p in (".","..") for p in parts), "unsafe IPA entry")
-            check(not re.search(r"[.](?:mobileprovision|p12|pfx|key)$|esp32s3.*_rom[.]bin$|diagnostic-factory",n,re.I), "forbidden payload member")
+            check(not re.search(r"[.](?:mobileprovision|p12|pfx|key)$|esp32s3.*_rom[.]bin$|factory[^/]*[.]bin$|(?:firmware-studio-s3|flash)[.]bin$",n,re.I), "forbidden payload member")
             check((z.getinfo(n).external_attr>>16)&0o170000 != 0o120000,"unexpected IPA symlink")
             if n.endswith("/"):
                 continue
@@ -67,12 +67,9 @@ def inventory(ipa, src, pin):
         check(REQUIRED|{"ArcletPad"}<=images.keys(),"required runtime components absent")
         for name in ("QEMU-LICENSE","QEMU-COPYING","QEMU-COPYING.LIB","Arclet-iOS-LICENSE"):
             check(BASE+"DependencyNotices/"+name in names_set, f"missing notice: {name}")
-        with z.open(BASE+"studio-s3-factory.bin") as f:
-            factory=sha(f)
-        check(factory==pin["factory_sha256"],"packaged guest differs from the verified producer pin")
     with ipa.open("rb") as f: ipa_hash=sha(f)
-    return {"ipa_sha256":ipa_hash,"factory_sha256":factory,"guest_producer_run":pin["run"],"guest_source_commit":pin["commit"],"native_image_sha256":images,"dependency_sources":receipt}
+    return {"ipa_sha256":ipa_hash,"guest_provisioning":"verified at first boot from official Arclet OS Releases (not bundled)","native_image_sha256":images,"dependency_sources":receipt}
 
 if __name__=="__main__":
-    ipa,src,pin=map(Path,sys.argv[1:])
-    print(json.dumps(inventory(ipa,src,json.loads(pin.read_bytes())),sort_keys=True,indent=2))
+    ipa,src=map(Path,sys.argv[1:])
+    print(json.dumps(inventory(ipa,src),sort_keys=True,indent=2))

@@ -16,6 +16,8 @@ import CryptoKit
     func writeUART(_ bytes: [UInt8])
     func pause()
     func resume()
+    var canRetrySetup: Bool { get }
+    func retrySetup()
     func reset() -> Bool
     func takeFrame() -> KodeckFrameSample
 }
@@ -152,6 +154,9 @@ private func appCPUSeconds() -> Double? {
             engine?.pause()
         }
     }
+    var canRetrySetup: Bool { engine?.canRetrySetup == true }
+    func retrySetup() { engine?.retrySetup() }
+
     func startEmbeddedGuest() {
         #if ARCLET_EMBEDDED_QEMU
         connect(EmbeddedKodeckEngine.shared)
@@ -265,12 +270,17 @@ private struct BootLogSheet: UIViewControllerRepresentable {
 
 struct ConsoleView: View {
     @AppStorage("showPerformanceOverlay") private var showPerformanceOverlay = false
+#if targetEnvironment(simulator) && ARCLET_SIM_STORE_TEST
     @AppStorage("bootNetworkDiagnosticGuest") private var bootNetworkDiagnosticGuest = false
+#endif
     @State private var requestedLaunch = false
     @State private var shareLog: BootLogShare?
     @State private var logUnavailable = false
     @State private var resetUnavailable = false
+#if targetEnvironment(simulator) && ARCLET_SIM_STORE_TEST
     @State private var diagnosticRelaunch = false
+#endif
+    @State private var phoneBattery = KodeckPhoneBattery.unavailable
     @StateObject private var panel = KodeckPanel()
     @Environment(\.scenePhase) private var phase
     private let inputTick = Timer.publish(every: 0.065, on: .main, in: .common).autoconnect()
@@ -295,6 +305,7 @@ struct ConsoleView: View {
                         if !panel.reset() { resetUnavailable = true }
                     } label: { Label("Reset", systemImage: "arrow.clockwise") }
                     Toggle("Performance Overlay", isOn: $showPerformanceOverlay)
+#if targetEnvironment(simulator) && ARCLET_SIM_STORE_TEST
                     if Bundle.main.url(forResource: "studio-s3-diagnostic-factory", withExtension: "bin") != nil {
                         Button {
                             bootNetworkDiagnosticGuest.toggle()
@@ -303,18 +314,24 @@ struct ConsoleView: View {
                             Label(bootNetworkDiagnosticGuest ? "Use Regular Guest on Next Launch" : "Use Network Diagnostic Guest on Next Launch", systemImage: "network")
                         }
                     }
+#endif
                 } label: {
                     HStack(spacing: 5) {
                         Text("ARCLET  /  KODECK")
                             .font(.system(.caption, design: .monospaced).weight(.bold))
                         Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+                        Text("·  " + phoneBattery.label)
+                            .font(.system(.caption2, design: .monospaced))
+                            .monospacedDigit()
                     }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .foregroundColor(mint)
                     .padding(.horizontal, 12)
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
-                .accessibilityLabel("Arclet Kodeck menu")
+                .accessibilityLabel(Text("Arclet Kodeck menu. " + phoneBattery.label))
                 .position(x: frame.size.width / 2, y: 29)
             }
         }
@@ -329,6 +346,7 @@ struct ConsoleView: View {
         } message: {
             Text("The virtual console hasn't started. Close and reopen Arclet to retry startup.")
         }
+#if targetEnvironment(simulator) && ARCLET_SIM_STORE_TEST
         .alert("Reopen Arclet to switch guests", isPresented: $diagnosticRelaunch) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -336,13 +354,23 @@ struct ConsoleView: View {
                  ? "Fully close and reopen Arclet. The diagnostic guest starts from the bundled firmware on a separate disk. Your regular saves stay untouched."
                  : "Fully close and reopen Arclet to return to your regular guest and saves.")
         }
+#endif
+        .onAppear { monitorBattery(phase == .active) }
         .onChange(of: phase) { newPhase in
+            monitorBattery(newPhase == .active)
             if requestedLaunch { panel.active(newPhase == .active) }
         }
         .onReceive(inputTick) { _ in
             if requestedLaunch && phase == .active { panel.pulseInput() }
         }
-        .onDisappear { panel.active(false) }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryLevelDidChangeNotification)
+            .receive(on: RunLoop.main)) { _ in readPhoneBattery() }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryStateDidChangeNotification)
+            .receive(on: RunLoop.main)) { _ in readPhoneBattery() }
+        .onDisappear {
+            monitorBattery(false)
+            panel.active(false)
+        }
 #if targetEnvironment(simulator) && ARCLET_SIM_STORE_TEST
         .task {
             guard ProcessInfo.processInfo.environment["ARCLET_SIM_STORE_TEST"] == "1" else { return }
@@ -397,6 +425,31 @@ struct ConsoleView: View {
     }
 #endif
 
+    @MainActor private func monitorBattery(_ active: Bool) {
+#if !targetEnvironment(simulator)
+        let device = UIDevice.current
+        device.isBatteryMonitoringEnabled = active
+        if active { readPhoneBattery() }
+#endif
+    }
+
+    @MainActor private func readPhoneBattery() {
+#if !targetEnvironment(simulator)
+        let device = UIDevice.current
+        guard device.isBatteryMonitoringEnabled else { return }
+        let power: KodeckPhoneBattery.Power
+        switch device.batteryState {
+        case .unplugged: power = .unplugged
+        case .charging: power = .charging
+        case .full: power = .full
+        case .unknown: power = .unknown
+        @unknown default: power = .unknown
+        }
+        let reading = KodeckPhoneBattery(level: device.batteryLevel, power: power)
+        if reading != phoneBattery { phoneBattery = reading }
+#endif
+    }
+
     private var screen: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 8).fill(Color.black)
@@ -415,8 +468,15 @@ struct ConsoleView: View {
                 .buttonStyle(.bordered)
                 .tint(mint)
             } else {
-                Text(panel.status).font(.system(.caption2, design: .monospaced))
-                    .multilineTextAlignment(.center).foregroundColor(.secondary).padding(5)
+                VStack(spacing: 4) {
+                    Text(panel.status).font(.system(.caption2, design: .monospaced))
+                        .multilineTextAlignment(.center).foregroundColor(.secondary).padding(5)
+                    if panel.canRetrySetup {
+                        Button("Retry Setup") { panel.retrySetup() }
+                            .buttonStyle(.bordered)
+                            .tint(mint)
+                    }
+                }
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8)).accessibilityLabel("Kodeck display")
@@ -672,11 +732,17 @@ private final class ArcletNative: @unchecked Sendable {
     private var wantsPause = false
     private enum BootPhase: String {
         case local = "Preparing local flash and eFuse"
+        case findGuest = "Checking GitHub for the latest Arclet OS"
+        case verifyGuestManifest = "Verifying the signed Arclet OS release"
+        case downloadGuest = "Downloading Arclet OS for Studio S3"
+        case verifyGuest = "Verifying the downloaded Arclet OS image"
+        case saveGuest = "Saving Arclet OS for offline use"
         case checkROM = "Checking the ESP32-S3 boot ROM"
         case downloadROM = "Downloading the ESP32-S3 boot ROM"
         case verifyROM = "Verifying the ESP32-S3 boot ROM"
     }
     private var started = false
+    private(set) var canRetrySetup = false
     private var startupFinished = false
     private var loggedStall = false
     private var bootPhase = BootPhase.local
@@ -763,6 +829,14 @@ private final class ArcletNative: @unchecked Sendable {
         ArcletBootLog.shared.write("Guest reset requested")
         return true
     }
+    func retrySetup() {
+        guard canRetrySetup, guestDispatchedAt == nil else { return }
+        canRetrySetup = false
+        started = false
+        startupFinished = false
+        loggedStall = false
+        resume()
+    }
     func resume() {
         wantsPause = false
         native?.pause(0)
@@ -826,7 +900,8 @@ private final class ArcletNative: @unchecked Sendable {
                 ArcletBootLog.shared.write("Preparing guest failed (\(reason.domain) \(reason.code))")
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.failed("\(self.bootPhase.rawValue) failed (\(reason.domain) \(reason.code)): \(reason.localizedDescription). Reopen to retry.")
+                    self.canRetrySetup = self.guestDispatchedAt == nil
+                    self.failed(reason.localizedDescription)
                 }
             }
         }
@@ -898,47 +973,46 @@ private final class ArcletNative: @unchecked Sendable {
 
     nonisolated private static func guestArguments(progress: @Sendable (BootPhase) -> Void) async throws -> [String] {
         let fm = FileManager.default
-        let flashBytes = 16 * 1024 * 1024
-        func readFactory(_ url: URL) throws -> Data {
+        let flashBytes = StudioS3GuestProvisioning.flashBytes
+        let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                 appropriateFor: nil, create: true)
+#if targetEnvironment(simulator) && ARCLET_SIM_STORE_TEST
+        let diagnosticURL = UserDefaults.standard.bool(forKey: "bootNetworkDiagnosticGuest")
+            ? Bundle.main.url(forResource: "studio-s3-diagnostic-factory", withExtension: "bin") : nil
+        let diagnosticSeed = try diagnosticURL.map { url in
             let length = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             guard (1...flashBytes).contains(length) else { throw CocoaError(.fileReadCorruptFile) }
             return try Data(contentsOf: url, options: .mappedIfSafe)
         }
-        let diagnosticURL = UserDefaults.standard.bool(forKey: "bootNetworkDiagnosticGuest")
-            ? Bundle.main.url(forResource: "studio-s3-diagnostic-factory", withExtension: "bin") : nil
-        let diagnosticSeed = try diagnosticURL.map(readFactory)
-        let diagnosticDigest = diagnosticSeed.map { seed in
-            SHA256.hash(data: seed).map { String(format: "%02x", $0) }.joined()
-        }
-        if let diagnosticDigest {
-            ArcletBootLog.shared.write("Guest storage: network diagnostic factory sha256 " + diagnosticDigest)
-        } else {
-            ArcletBootLog.shared.write("Guest storage: regular")
-        }
-        let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                 appropriateFor: nil, create: true)
-        // Give each signed factory its own diagnostic disk; never replace any
-        // existing guest's flash or eFuse, including the old unkeyed diagnostic disk.
+#else
+        let diagnosticSeed: Data? = nil
+#endif
+        let diagnosticDigest = diagnosticSeed.map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
         let base = StudioS3GuestStorage.directory(in: support, diagnosticFactoryDigest: diagnosticDigest)
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
         let flash = base.appendingPathComponent("flash.bin")
         let efuse = base.appendingPathComponent("efuse.bin")
-        if !fm.fileExists(atPath: flash.path) {
-            var image: Data
-            if let diagnosticSeed {
-                image = diagnosticSeed
-            } else {
-                guard let seed = Bundle.main.url(forResource: "studio-s3-factory", withExtension: "bin") else {
-                    throw CocoaError(.fileNoSuchFile)
-                }
-                image = try readFactory(seed)
+
+        if var fixture = diagnosticSeed, let digest = diagnosticDigest {
+            ArcletBootLog.shared.write("Guest storage: network diagnostic factory sha256 " + digest)
+            if !fm.fileExists(atPath: flash.path) {
+                fixture.append(Data(repeating: 0xff, count: flashBytes - fixture.count))
+                try fixture.write(to: flash, options: .atomic)
             }
-            image.append(Data(repeating: 0xff, count: flashBytes - image.count))
-            try image.write(to: flash, options: .atomic)
+        } else {
+            ArcletBootLog.shared.write("Guest storage: regular")
+            let version = try await StudioS3GuestProvisioning.provisionFlash(at: flash) { stage in
+                switch stage {
+                case .findRelease: progress(.findGuest)
+                case .verifyManifest: progress(.verifyGuestManifest)
+                case .downloadFactory: progress(.downloadGuest)
+                case .verifyFactory: progress(.verifyGuest)
+                case .saveFactory: progress(.saveGuest)
+                }
+            }
+            if let version { ArcletBootLog.shared.write("Installed signed Studio S3 factory v" + version) }
         }
-        guard try flash.resourceValues(forKeys: [.fileSizeKey]).fileSize == flashBytes else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
+        try StudioS3GuestProvisioning.checkExistingFlash(at: flash)
         if !fm.fileExists(atPath: efuse.path) {
             var bytes = Data(repeating: 0, count: 1024)
             bytes[64] = 1 // Studio S3 ADC calibration fixture, not a physical device identity.
@@ -955,7 +1029,8 @@ private final class ArcletNative: @unchecked Sendable {
                 "-drive", "file=\(escaped(efuse)),if=none,format=raw,id=efuse",
                 "-global", "driver=nvram.esp32s3.efuse,property=drive,value=efuse",
                 "-global", "driver=timer.esp32s3.timg,property=wdt_disable,value=true",
-                "-device", "loader,addr=0x20030000,data=0x41430050,data-len=4", "-no-reboot"]
+                // The guest has no live phone battery feed. 0xff means unknown, not a fake 80%.
+                "-device", "loader,addr=0x20030000,data=0x414300ff,data-len=4", "-no-reboot"]
     }
 }
 #endif
